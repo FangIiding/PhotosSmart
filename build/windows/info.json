@@ -1,0 +1,17 @@
+{
+	"fixed": {
+		"file_version": "0.11.1",
+		"product_version": "0.11.1"
+	},
+	"info": {
+		"0409": {
+			"FileVersion": "0.11.1",
+			"ProductVersion": "0.11.1",
+			"CompanyName": "xob0t",
+			"FileDescription": "Google Photos Unofficial Client",
+			"LegalCopyright": "© now, My Company",
+			"ProductName": "gotohp",
+			"Comments": "This is a comment"
+		}
+	}
+}
