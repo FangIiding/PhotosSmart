@@ -1,4 +1,4 @@
 interface:
   display_name: "PhotosSmart 相册助手"
-  short_description: "安装校验 Windows 便携版，排查上传与续传问题，检查源码发布隐私"
-  default_prompt: "请用 $photos-smart 检查 PhotosSmart 的安装状态和上传设置。"
+  short_description: "安装 Windows 相册客户端，指导上传、查重和续传，排查网速并维护源码"
+  default_prompt: "请用 $photos-smart 帮我完成首次上传，保留本地原件。"

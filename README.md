@@ -66,10 +66,10 @@ Windows x64 用户只需要 PhotosSmart.exe。放到单独的可写目录，双�
 
 ## Codex 技能
 
-[photos-smart](skills/photos-smart/SKILL.md) 支持便携版安装与校验、登录引导、并发调优、续传排障、源码构建和发布前隐私检查。下载源码后，将整个 `skills/photos-smart` 目录复制到 `~/.codex/skills/` 下，重启 Codex。也可使用下方命令从 GitHub 安装。
+[photos-smart](skills/photos-smart/SKILL.md) 支持便携版安装与校验、登录引导、并发调优、续传排障、源码构建和开发测试。仅在明确要求审计或发布时才运行隐私检查。下载源码后，将整个 `skills/photos-smart` 目录复制到 `~/.codex/skills/` 下，重启 Codex。也可使用下方命令从 GitHub 安装。
 
 ```text
 $skill-installer 从 https://github.com/FangIiding/PhotosSmart/tree/main/skills/photos-smart 安装技能
 ```
 
-例如输入「$photos-smart 帮我校验便携版并诊断单个视频上传慢的原因」。技能不包含账号或客户端，安装脚本按需下载固定版本，也可指定离线 ZIP。隐私检查仅匹配常见模式，发布前仍需人工复核。
+例如输入「$photos-smart 帮我校验便携版并诊断单个视频上传慢的原因」。技能不包含账号或客户端，安装脚本按需下载固定版本，也可指定离线 ZIP。详见[使用指南](skills/photos-smart/references/use.md)、[传输排障](skills/photos-smart/references/transfer.md)和[开发环境](skills/photos-smart/references/develop.md)。
