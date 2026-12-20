@@ -1,3 +1,8 @@
+# PhotosSmart v0.13.2 (Gemini)
+
+- 紧急修复 v0.13.1 中将 `photosdata-pa.googleapis.com` 切到 Google 上传边缘 IP 导致已鉴权请求返回 `HTTP 403 AccessDenied` 的问题：恢复 `photosdata-pa.googleapis.com` 走已验证的 `rules.json` 入口（`47.102.115.14`），正文上传仍走 16 个优选 Google IP 池。
+- 完整保留 5 档自适应批量查重（`5×5 / 4×25 / 3×125 / 2×250 / 1×500`）与非阻塞 500 张/批多相册并发写入。
+
 # PhotosSmart v0.13.1 (Gemini)
 
 - 元数据接口 `photosdata-pa.googleapis.com` 摆脱单 IP `47.102.115.14` 瓶颈：默认规则切换为直连实测低延迟 Google IP `34.144.170.27`，并在启用调度器时从健康首选 Google IP 池自动轮询。

@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -56,33 +55,6 @@ type scheduler struct {
 }
 
 var smart *scheduler
-var rpcIPCounter atomic.Uint64
-
-// pickRPCIP returns a healthy, non-disabled Google IP from the top preferred lanes
-// for photosdata-pa.googleapis.com, spreading metadata RPCs away from slow relay IPs.
-func (p *scheduler) pickRPCIP() string {
-	p.Lock()
-	a := p.ranked()
-	var candidates []string
-	for _, l := range a {
-		if l.IP == "47.102.115.14" {
-			continue
-		}
-		candidates = append(candidates, l.IP)
-		if len(candidates) >= 4 {
-			break
-		}
-	}
-	if len(candidates) == 0 && len(a) > 0 {
-		candidates = append(candidates, a[0].IP)
-	}
-	p.Unlock()
-	if len(candidates) == 0 {
-		return ""
-	}
-	idx := rpcIPCounter.Add(1) - 1
-	return candidates[idx%uint64(len(candidates))]
-}
 
 func newScheduler(dir string) *scheduler {
 	p := &scheduler{dir: dir, cfg: profile{Threads: 16, Auto: true, Switch: true, Limit: 0, RPCLimit: defaultRPCLimit, Disabled: map[string]bool{"66.102.1.81": true, "66.102.1.84": true}}}
