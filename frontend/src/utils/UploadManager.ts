@@ -162,9 +162,14 @@ class UploadManager {
 
     Events.On("uploadWarning", (event: { data: PreflightWarning }) => {
       if (event.data.Code === "scan_notice") {
-        toast.warning("文件扫描提示", { description: event.data.Message, duration: 15000 });
+        toast.warning("文件扫描提示", { description: event.data.Message, duration: 8000 });
       }
-      this.state.warnings.push(event.data);
+      const duplicate = this.state.warnings.some(
+        (w) => w.Code === event.data.Code && w.Message === event.data.Message
+      );
+      if (!duplicate) {
+        this.state.warnings.push(event.data);
+      }
       if (!isSkippedUploadWarning(event.data.Code)) {
         this.state.results.warnings.push({
           paths: event.data.Paths,
@@ -195,7 +200,7 @@ class UploadManager {
     Events.On("FileStatus", (event: { data: FileUploadResult }) => {
       const { Path, Paths } = event.data;
       if (event.data.IsError && !Path && this.state.totalFiles === 0) {
-        toast.error("无法读取拖入的文件或目录，请检查访问权限。", { duration: 15000 });
+        toast.error("无法读取拖入的文件或目录，请检查访问权限。", { duration: 3500 });
       }
 
       this.state.uploadedFiles += recordUploadResult(this.state.results, event.data);

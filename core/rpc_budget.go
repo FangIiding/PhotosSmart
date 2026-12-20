@@ -173,7 +173,7 @@ func newRPCBudget(limit int, clock rpcClock) *rpcBudget {
 		window:       rpcWindowDuration,
 		limit:        limit,
 		effective:    limit,
-		reserveRatio: 4,
+		reserveRatio: 10,
 		baseCooldown: defaultRPCCooldownBase,
 		maxCooldown:  defaultRPCCooldownMax,
 		recoverEvery: defaultRecoverSuccess,
@@ -496,7 +496,7 @@ func rpcStatsFor(account string) RPCStats {
 	if b == nil {
 		reserve := 0
 		if limit >= 4 {
-			reserve = limit / 4
+			reserve = max(1, limit/10)
 		}
 		return RPCStats{
 			Limit:     limit,

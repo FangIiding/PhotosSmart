@@ -208,18 +208,18 @@ finished:
 
 func TestRPCBudgetReserveProtectsCommitAndAlbum(t *testing.T) {
 	clk := newFakeRPCClock(time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC))
-	budget := newRPCBudget(20, clk) // 15 for check, 5 reserved for commit/album
+	budget := newRPCBudget(20, clk) // 18 for check, 2 reserved (10%) for commit/album
 
-	for i := 0; i < 15; i++ {
+	for i := 0; i < 18; i++ {
 		if i > 0 {
-			clk.Advance(4 * time.Second)
+			clk.Advance(3334 * time.Millisecond) // 60s / 18 = 3.3333s; 17*3.334s = 56.678s < 60s
 		}
 		if _, err := budget.acquire(context.Background(), rpcCheck); err != nil {
 			t.Fatalf("check %d failed: %v", i, err)
 		}
 	}
-	// Now 15 stamps are in the rolling window (t=0..56s), nextCheck=60s.
-	// A 16th rpcCheck must block, whereas rpcCommit and rpcAlbum MUST still get reserved slots immediately!
+	// Now 18 stamps are in the rolling window (t=0..56.678s), nextCheck=60.01s.
+	// A 19th rpcCheck must block, whereas rpcCommit and rpcAlbum MUST still get the 2 reserved slots!
 	checkCtx, checkCancel := context.WithCancel(context.Background())
 	checkDone := make(chan error, 1)
 	go func() {
@@ -230,14 +230,14 @@ func TestRPCBudgetReserveProtectsCommitAndAlbum(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	if clk.WaiterCount() == 0 {
-		t.Fatal("expected 16th rpcCheck to wait for reserve/window")
+		t.Fatal("expected 19th rpcCheck to wait for reserve/window")
 	}
 
-	// Commit and Album should succeed immediately at t=56s (and t=59s) using reserved slots!
+	// Commit and Album should succeed immediately using reserved slots!
 	if _, err := budget.acquire(context.Background(), rpcCommit); err != nil {
 		t.Fatalf("commit should use reserved quota: %v", err)
 	}
-	clk.Advance(3 * time.Second) // t=59s (< 60s, oldest stamp at t=0 still in window)
+	clk.Advance(3001 * time.Millisecond) // t=59.679s (< 60s, oldest stamp at t=0 still in window; gap 60/20=3s)
 	if _, err := budget.acquire(context.Background(), rpcAlbum); err != nil {
 		t.Fatalf("album should use reserved quota: %v", err)
 	}
@@ -616,5 +616,160 @@ func TestLargeScale100kDispatchAndSnapshotRecovery(t *testing.T) {
 		if snap.Options.DeleteFromHost || snap.Options.ForceUpload {
 			t.Fatal("recovery snapshot must disable DeleteFromHost and ForceUpload")
 		}
+	}
+}
+
+type captureAlbumReporter struct {
+	NopReporter
+	mu        sync.Mutex
+	progress  []AlbumStatus
+	complete  []AlbumStatus
+	warnings  []PreflightWarning
+	albumErrs []AlbumError
+}
+
+func (r *captureAlbumReporter) AlbumProgress(s AlbumStatus) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.progress = append(r.progress, s)
+}
+func (r *captureAlbumReporter) AlbumComplete(s AlbumStatus) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.complete = append(r.complete, s)
+}
+func (r *captureAlbumReporter) Warning(w PreflightWarning) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.warnings = append(r.warnings, w)
+}
+func (r *captureAlbumReporter) AlbumError(e AlbumError) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.albumErrs = append(r.albumErrs, e)
+}
+
+type flakyAddAlbumMock struct {
+	created      int
+	addCalls     int
+	failFirstAdd bool
+	addedKeys    []string
+}
+
+func (m *flakyAddAlbumMock) CreateAlbum(_ string, keys []string) (string, error) {
+	m.created++
+	m.addedKeys = append(m.addedKeys, keys...)
+	return "AF1QipConfirmedAlbum", nil
+}
+func (m *flakyAddAlbumMock) AddMediaToAlbum(id string, keys []string) error {
+	m.addCalls++
+	if id != "AF1QipConfirmedAlbum" {
+		return fmt.Errorf("unexpected album id %s", id)
+	}
+	if m.failFirstAdd && m.addCalls == 1 {
+		return classifyHTTPStatus(http.StatusTooManyRequests, 0)
+	}
+	m.addedKeys = append(m.addedKeys, keys...)
+	return nil
+}
+
+func TestAlbumJournalAutoUnlocksConfirmedAlbumAfterAddFailure(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("uses Windows DPAPI session protection")
+	}
+	dbPath := filepath.Join(t.TempDir(), "album-unlock.db")
+	db, err := openJournal(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	mock := &flakyAddAlbumMock{failFirstAdd: true}
+	reporter := &captureAlbumReporter{}
+	opts := UploadOptions{AlbumAutoMode: true, Api: ApiOptions{Account: "unlock@example.com"}}
+	samplePath := filepath.Join(t.TempDir(), "albumA", "p1.jpg")
+
+	// Run 1: create album with k1, then simulate legacy v0.12.0 leaving k2 with confirmed=0 on the confirmed album.
+	in1 := make(chan FileUploadResult, 1)
+	in1 <- FileUploadResult{MediaKey: "k1", Path: samplePath}
+	close(in1)
+	if failed := syncAlbums(context.Background(), db, mock, opts, in1, reporter); failed {
+		t.Fatal("initial album creation failed")
+	}
+	if mock.created != 1 {
+		t.Fatalf("expected 1 created album, got %d", mock.created)
+	}
+
+	// Manually inject a legacy confirmed=0 row for k2 against the already-created album
+	absDir, _ := filepath.Abs(filepath.Dir(samplePath))
+	group := taskID("unlock@example.com", "auto:"+strings.ToLower(absDir))
+	albumRowID := taskID(group, "0")
+	if _, err := db.Exec("INSERT INTO members VALUES(?,?,?,0)", group, taskID(group, "k2"), albumRowID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 2 (resume): k1 is already confirmed (skipped), k2 (previously confirmed=0) and k3 are added to the SAME album!
+	// First AddMediaToAlbum returns 429 and retries cleanly.
+	reporter2 := &captureAlbumReporter{}
+	in2 := make(chan FileUploadResult, 3)
+	in2 <- FileUploadResult{MediaKey: "k1", Path: samplePath}
+	in2 <- FileUploadResult{MediaKey: "k2", Path: samplePath}
+	in2 <- FileUploadResult{MediaKey: "k3", Path: samplePath}
+	close(in2)
+	if failed := syncAlbums(context.Background(), db, mock, opts, in2, reporter2); failed {
+		t.Fatalf("resumed album sync should auto-unlock and retry cleanly, errs=%+v", reporter2.albumErrs)
+	}
+	if mock.created != 1 {
+		t.Fatalf("must NOT create duplicate album, created=%d", mock.created)
+	}
+	if mock.addCalls != 2 {
+		t.Fatalf("expected 1 failed 429 attempt + 1 retry success, addCalls=%d", mock.addCalls)
+	}
+	if len(reporter2.progress) == 0 || len(reporter2.complete) == 0 {
+		t.Fatalf("expected live AlbumProgress and AlbumComplete updates: progress=%d complete=%d", len(reporter2.progress), len(reporter2.complete))
+	}
+	lastComplete := reporter2.complete[len(reporter2.complete)-1]
+	if lastComplete.ItemsAdded != 3 {
+		t.Fatalf("expected 3 confirmed items in album, got %+v", lastComplete)
+	}
+}
+
+func TestAlbumJournalStillBlocksUnconfirmedCreateWithWarning(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("uses Windows DPAPI session protection")
+	}
+	dbPath := filepath.Join(t.TempDir(), "album-create-block.db")
+	db, err := openJournal(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	samplePath := filepath.Join(t.TempDir(), "albumB", "p1.jpg")
+	absDir, _ := filepath.Abs(filepath.Dir(samplePath))
+	group := taskID("createblock@example.com", "auto:"+strings.ToLower(absDir))
+	albumRowID := taskID(group, "0")
+	// Simulate CreateAlbum crash before remote ID returned: albums.remote IS NULL, members.confirmed = 0
+	if _, err := db.Exec("INSERT INTO albums(id, remote) VALUES(?, NULL)", albumRowID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO members VALUES(?,?,?,0)", group, taskID(group, "k1"), albumRowID); err != nil {
+		t.Fatal(err)
+	}
+
+	mock := &flakyAddAlbumMock{}
+	reporter := &captureAlbumReporter{}
+	opts := UploadOptions{AlbumAutoMode: true, Api: ApiOptions{Account: "createblock@example.com"}}
+	in := make(chan FileUploadResult, 1)
+	in <- FileUploadResult{MediaKey: "k1", Path: samplePath}
+	close(in)
+	if failed := syncAlbums(context.Background(), db, mock, opts, in, reporter); !failed {
+		t.Fatal("expected unconfirmed CreateAlbum to remain safely blocked")
+	}
+	if mock.created != 0 {
+		t.Fatalf("must NOT replay unconfirmed CreateAlbum, created=%d", mock.created)
+	}
+	if len(reporter.warnings) == 0 || reporter.warnings[0].Code != "album-paused" {
+		t.Fatalf("expected persistent album-paused warning, got %+v", reporter.warnings)
 	}
 }

@@ -154,7 +154,12 @@ function warningFiles(paths: string[]): string {
         class="h-1.5"
       />
       <p class="text-xs text-muted-foreground mt-1">
-        {{ state.albumStatus.ItemsAdded }} / {{ state.albumStatus.TotalItems }} 项
+        <template v-if="state.albumStatus.TotalItems > state.albumStatus.ItemsAdded">
+          已写入 {{ state.albumStatus.ItemsAdded }} / {{ state.albumStatus.TotalItems }} 项（队列中 {{ state.albumStatus.TotalItems - state.albumStatus.ItemsAdded }} 项）
+        </template>
+        <template v-else>
+          已同步 {{ state.albumStatus.ItemsAdded }} 项
+        </template>
       </p>
     </div>
 

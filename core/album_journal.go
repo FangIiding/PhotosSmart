@@ -50,6 +50,16 @@ type albumBatch struct {
 
 var errUnconfirmed = errors.New("相册写入结果待确认，已停止重复请求")
 
+func (b *albumBatch) reportProgress(report UploadReporter, name string, part int) {
+	inPart := max(0, b.count-part*AlbumLimit)
+	report.AlbumProgress(AlbumStatus{
+		AlbumName:  name,
+		ItemsAdded: inPart,
+		TotalItems: inPart + len(b.keys),
+		IsComplete: false,
+	})
+}
+
 func (b *albumBatch) flush(ctx context.Context, db *sql.DB, api albumWriter, report UploadReporter) error {
 	if len(b.keys) == 0 || b.blocked {
 		return nil
@@ -86,6 +96,7 @@ func (b *albumBatch) flush(ctx context.Context, db *sql.DB, api albumWriter, rep
 			}
 			remote = string(data)
 		}
+		b.reportProgress(report, name, part)
 		tx, e := db.Begin()
 		if e != nil {
 			return e
@@ -97,7 +108,7 @@ func (b *albumBatch) flush(ctx context.Context, db *sql.DB, api albumWriter, rep
 			if e != nil {
 				break
 			}
-			_, e = tx.Exec("INSERT INTO members VALUES(?,?,?,0)", b.group, taskID(b.group, key), id)
+			_, e = tx.Exec("INSERT OR IGNORE INTO members VALUES(?,?,?,0)", b.group, taskID(b.group, key), id)
 		}
 		if e != nil {
 			tx.Rollback()
@@ -116,14 +127,12 @@ func (b *albumBatch) flush(ctx context.Context, db *sql.DB, api albumWriter, rep
 				enc, e = protectSession([]byte(remote), true)
 			}
 		} else {
-			if ctxAPI, ok := api.(albumContextWriter); ok {
-				e = ctxAPI.AddMediaToAlbumContext(ctx, remote, keys)
-			} else {
-				e = api.AddMediaToAlbum(remote, keys)
-			}
+			e = addMediaToConfirmedAlbum(ctx, api, remote, keys)
 		}
-		if errors.Is(e, errRPCNotDispatched) {
-			// Request was cancelled before leaving the client; roll back the pre-inserted unconfirmed rows.
+		if errors.Is(e, errRPCNotDispatched) || (!create && e != nil) {
+			// For cancelled pre-dispatch requests or failed AddMediaToAlbum on an
+			// already-created album, clean up unconfirmed member rows so the album
+			// is never permanently wedged and can safely retry on resume.
 			txRollback, rerr := db.Begin()
 			if rerr == nil {
 				_, _ = txRollback.Exec("DELETE FROM members WHERE album=? AND confirmed=0", id)
@@ -159,9 +168,57 @@ func (b *albumBatch) flush(ctx context.Context, db *sql.DB, api albumWriter, rep
 		for _, k := range keys {
 			delete(b.known, k)
 		}
-		report.AlbumComplete(AlbumStatus{AlbumName: name, ItemsAdded: b.count - part*AlbumLimit, TotalItems: b.count - part*AlbumLimit, IsComplete: true})
+		inPart := b.count - part*AlbumLimit
+		report.AlbumComplete(AlbumStatus{
+			AlbumName:  name,
+			ItemsAdded: inPart,
+			TotalItems: inPart + len(b.keys),
+			IsComplete: len(b.keys) == 0,
+		})
 	}
 	return nil
+}
+
+func addMediaToConfirmedAlbum(ctx context.Context, api albumWriter, remote string, keys []string) error {
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if ctx != nil && ctx.Err() != nil {
+			return fmt.Errorf("%w: %w", errRPCNotDispatched, ctx.Err())
+		}
+		if attempt > 0 {
+			if errors.Is(lastErr, errRateLimited) {
+				if realAPI, ok := api.(*Api); ok {
+					if err := realAPI.waitRPCCooldown(ctx); err != nil {
+						return fmt.Errorf("%w: %w", errRPCNotDispatched, err)
+					}
+				}
+			} else {
+				delay := time.Duration(1<<uint(attempt-1)) * time.Second
+				t := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return fmt.Errorf("%w: %w", errRPCNotDispatched, ctx.Err())
+				case <-t.C:
+				}
+			}
+		}
+		var err error
+		if ctxAPI, ok := api.(albumContextWriter); ok {
+			err = ctxAPI.AddMediaToAlbumContext(ctx, remote, keys)
+		} else {
+			err = api.AddMediaToAlbum(remote, keys)
+		}
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if errors.Is(err, errRPCNotDispatched) || !isRetryableAlbumError(err) {
+			return err
+		}
+	}
+	return lastErr
 }
 
 func syncAlbums(ctx context.Context, db *sql.DB, api albumWriter, o UploadOptions, in <-chan FileUploadResult, r UploadReporter) (failed bool) {
@@ -176,8 +233,15 @@ func syncAlbums(ctx context.Context, db *sql.DB, api albumWriter, o UploadOption
 		msg := "相册任务记录异常，已暂停该相册"
 		if errors.Is(e, errUnconfirmed) {
 			msg = e.Error()
+		} else if e != nil {
+			msg = e.Error()
 		}
 		r.AlbumError(AlbumError{AlbumName: b.name, Error: msg})
+		r.Warning(PreflightWarning{
+			Code:    "album-paused",
+			Message: fmt.Sprintf("相册「%s」已暂停：%s", b.name, msg),
+			Paths:   []string{},
+		})
 	}
 	flush := func(b *albumBatch) {
 		delete(dirty, b)
@@ -227,15 +291,46 @@ func syncAlbums(ctx context.Context, db *sql.DB, api albumWriter, o UploadOption
 			if b == nil {
 				b = &albumBatch{group: group, name: name, known: map[string]bool{}}
 				groups[group] = b
-				var uncertain int
-				e := db.QueryRow("SELECT count(*),coalesce(sum(1-confirmed),0) FROM members WHERE groupid=?", group).Scan(&b.count, &uncertain)
-				if e != nil {
+				explicit := IsAlbumKey(name)
+				var uncertainCreate int
+				if !explicit {
+					e := db.QueryRow(`
+						SELECT count(*) FROM members m
+						LEFT JOIN albums a ON a.id = m.album
+						WHERE m.groupid=? AND m.confirmed=0 AND (a.remote IS NULL OR length(a.remote)=0)`, group).Scan(&uncertainCreate)
+					if e != nil {
+						fail(b, e)
+						continue
+					}
+					if uncertainCreate > 0 {
+						fail(b, errUnconfirmed)
+						continue
+					}
+				}
+				// Any remaining confirmed=0 rows belong to albums whose remote ID is already
+				// known (or an explicit album key). Clean them up so AddMediaToAlbum can
+				// safely re-add those items into the existing album on resume.
+				if _, e := db.Exec("DELETE FROM members WHERE groupid=? AND confirmed=0", group); e != nil {
 					fail(b, e)
 					continue
 				}
-				if uncertain > 0 {
-					fail(b, errUnconfirmed)
+				if e := db.QueryRow("SELECT count(*) FROM members WHERE groupid=? AND confirmed=1", group).Scan(&b.count); e != nil {
+					fail(b, e)
 					continue
+				}
+				if b.count > 0 {
+					part := max(0, (b.count-1)/AlbumLimit)
+					displayName := b.name
+					if part > 0 {
+						displayName = fmt.Sprintf("%s (%d)", b.name, part+1)
+					}
+					inPart := b.count - part*AlbumLimit
+					r.AlbumComplete(AlbumStatus{
+						AlbumName:  displayName,
+						ItemsAdded: inPart,
+						TotalItems: inPart,
+						IsComplete: true,
+					})
 				}
 			}
 			key := result.MediaKey
@@ -243,7 +338,7 @@ func syncAlbums(ctx context.Context, db *sql.DB, api albumWriter, o UploadOption
 				continue
 			}
 			var present int
-			e := db.QueryRow("SELECT EXISTS(SELECT 1 FROM members WHERE groupid=? AND media=?)", group, taskID(group, key)).Scan(&present)
+			e := db.QueryRow("SELECT EXISTS(SELECT 1 FROM members WHERE groupid=? AND media=? AND confirmed=1)", group, taskID(group, key)).Scan(&present)
 			if e != nil {
 				fail(b, e)
 				continue
@@ -256,6 +351,13 @@ func syncAlbums(ctx context.Context, db *sql.DB, api albumWriter, o UploadOption
 			dirty[b] = true
 			if b.count == 0 || len(b.keys) >= 50 {
 				flush(b)
+			} else if len(b.keys) == 1 || len(b.keys)%10 == 0 {
+				part := b.count / AlbumLimit
+				displayName := b.name
+				if part > 0 {
+					displayName = fmt.Sprintf("%s (%d)", b.name, part+1)
+				}
+				b.reportProgress(r, displayName, part)
 			}
 		}
 	}
