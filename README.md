@@ -63,3 +63,13 @@ Windows x64 用户只需要 PhotosSmart.exe。放到单独的可写目录，双�
 ## 来源与许可
 
 基于 [gotohp 提交 1ca29b1](https://github.com/xob0t/gotohp/tree/1ca29b157a286f0910b05c5f41c93c156b3340f3)，保留原作者 xob0t 的 [MIT 许可](LICENSE)。本项目新增了 Windows 线路调度、断点恢复、中文操作界面及相关测试。网络规则设计参考了 [Sheas-Cealer](https://github.com/SpaceTimee/Sheas-Cealer) 和 [Cealing-Host](https://github.com/SpaceTimee/Cealing-Host)，没有打包它们的应用或完整规则库。
+
+## Codex 技能
+
+[photos-smart](skills/photos-smart/SKILL.md) 支持便携版安装与校验、登录引导、并发调优、续传排障、源码构建和发布前隐私检查。下载源码后，将整个 `skills/photos-smart` 目录复制到 `~/.codex/skills/` 下，重启 Codex。也可使用下方命令从 GitHub 安装。
+
+```text
+$skill-installer 从 https://github.com/FangIiding/PhotosSmart/tree/main/skills/photos-smart 安装技能
+```
+
+例如输入「$photos-smart 帮我校验便携版并诊断单个视频上传慢的原因」。技能不包含账号或客户端，安装脚本按需下载固定版本，也可指定离线 ZIP。隐私检查仅匹配常见模式，发布前仍需人工复核。
