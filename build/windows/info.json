@@ -1,12 +1,12 @@
 {
   "fixed": {
-    "file_version": "0.13.0",
-    "product_version": "0.13.0"
+    "file_version": "0.13.1",
+    "product_version": "0.13.1"
   },
   "info": {
     "0409": {
-      "FileVersion": "0.13.0",
-      "ProductVersion": "0.13.0",
+      "FileVersion": "0.13.1",
+      "ProductVersion": "0.13.1",
       "ProductName": "PhotosSmart",
       "CompanyName": "PhotosSmart",
       "FileDescription": "PhotosSmart - Google Photos uploader",

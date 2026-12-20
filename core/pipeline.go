@@ -368,15 +368,23 @@ func (m *UploadManager) runPipeline(items []UploadWorkItem, o UploadOptions, n i
 		}
 		p.commits <- a
 	}
-	albumAPI, e := NewApi(o.Api)
-	if e != nil {
-		abort()
-		return
+	albumAPIs := make([]albumWriter, 0, maxConcurrentAlbumFlushes)
+	for range maxConcurrentAlbumFlushes {
+		a, e := NewApi(o.Api)
+		if e != nil {
+			abort()
+			return
+		}
+		albumAPIs = append(albumAPIs, a)
 	}
-	precheckAPI, e := NewApi(o.Api)
-	if e != nil {
-		abort()
-		return
+	precheckAPIs := make([]*Api, 0, 5)
+	for range 5 {
+		a, e := NewApi(o.Api)
+		if e != nil {
+			abort()
+			return
+		}
+		precheckAPIs = append(precheckAPIs, a)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -405,9 +413,9 @@ func (m *UploadManager) runPipeline(items []UploadWorkItem, o UploadOptions, n i
 	batchCtx, stopBatch := context.WithCancel(ctx)
 	drainedBatches := make(chan struct{})
 	go func() { defer close(drainedBatches); p.batchLoop(batchCtx, <-p.commits) }()
-	albums := make(chan FileUploadResult, 256)
+	albums := newAlbumQueue()
 	drained := make(chan bool, 1)
-	go func() { drained <- syncAlbums(ctx, db, albumAPI, o, albums, report) }()
+	go func() { drained <- syncAlbumsPool(ctx, db, albumAPIs, o, albums, report) }()
 
 	recordResult := func(id int, r FileUploadResult, emitThread bool) {
 		resultMu.Lock()
@@ -427,11 +435,11 @@ func (m *UploadManager) runPipeline(items []UploadWorkItem, o UploadOptions, n i
 			report.ThreadStatus(ThreadStatus{WorkerID: id, Status: "idle"})
 		}
 		if r.MediaKey != "" && !r.IsError {
-			albums <- r
+			albums.Push(r)
 		}
 	}
 
-	ready, precheckDone := p.startPrecheck(ctx, precheckAPI, items, o, func(r FileUploadResult) {
+	ready, precheckDone := p.startPrecheckPool(ctx, precheckAPIs, items, o, func(r FileUploadResult) {
 		recordResult(hashBatchWorkerID, r, false)
 	})
 	p.dispatchStream(ctx, ready, n, func(id int, prep preparedItem) FileUploadResult {
@@ -443,7 +451,7 @@ func (m *UploadManager) runPipeline(items []UploadWorkItem, o UploadOptions, n i
 	<-precheckDone
 	stopBatch()
 	<-drainedBatches
-	close(albums)
+	albums.Close()
 	albumFailed := <-drained
 	if !albumFailed && ctx.Err() == nil {
 		if e := saveSnapshot(db, o, failedFiles); e != nil {

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -17,11 +18,36 @@ import (
 
 const (
 	photosHashCheckEndpoint = "https://photosdata-pa.googleapis.com/6439526531001121323/5084965799730810217"
-	hashBatchMax            = 100
-	hashBatchWait           = 200 * time.Millisecond
-	hashPrecheckWorkers     = 4
+	hashBatchMax            = 500
+	hashBatchWait           = 150 * time.Millisecond
+	hashPrecheckWorkers     = 8
 	hashBatchWorkerID       = -1
 )
+
+type hashBatchTier struct {
+	minBacklog  int
+	batchSize   int
+	concurrency int
+}
+
+// Adaptive hash-check tiers: small backlog uses small batches with higher concurrency
+// for low latency; large backlog scales up to 500 hashes per RPC to minimize RPC overhead.
+var hashBatchTiers = []hashBatchTier{
+	{minBacklog: 400, batchSize: 500, concurrency: 1},
+	{minBacklog: 200, batchSize: 250, concurrency: 2},
+	{minBacklog: 100, batchSize: 125, concurrency: 3},
+	{minBacklog: 20, batchSize: 25, concurrency: 4},
+	{minBacklog: 0, batchSize: 5, concurrency: 5},
+}
+
+func selectHashBatchTier(backlog int) hashBatchTier {
+	for _, t := range hashBatchTiers {
+		if backlog >= t.minBacklog {
+			return t
+		}
+	}
+	return hashBatchTiers[len(hashBatchTiers)-1]
+}
 
 func appendProtoBytesField(dst []byte, fieldNum protowire.Number, body []byte) []byte {
 	dst = protowire.AppendTag(dst, fieldNum, protowire.BytesType)
@@ -319,10 +345,8 @@ type hashedCandidate struct {
 	err  error
 }
 
-// startPrecheck runs a bounded streaming SHA-1 hasher + batched remote deduplication stage
-// ahead of the upload workers. Remote duplicates are resolved immediately (100 per RPC) and
-// fed directly into albums without occupying upload slots; non-duplicates pass their
-// precomputed SHA-1 to upload workers so files are never hashed twice.
+// startPrecheck runs a bounded streaming SHA-1 hasher + adaptive multi-tier batched
+// remote deduplication stage ahead of the upload workers.
 func (p *pipeline) startPrecheck(
 	ctx context.Context,
 	a *Api,
@@ -330,11 +354,25 @@ func (p *pipeline) startPrecheck(
 	o UploadOptions,
 	onResolved func(FileUploadResult),
 ) (<-chan preparedItem, <-chan struct{}) {
-	bufCap := max(256, p.window.ceiling*8)
+	var apis []*Api
+	if a != nil {
+		apis = []*Api{a}
+	}
+	return p.startPrecheckPool(ctx, apis, items, o, onResolved)
+}
+
+func (p *pipeline) startPrecheckPool(
+	ctx context.Context,
+	apis []*Api,
+	items []UploadWorkItem,
+	o UploadOptions,
+	onResolved func(FileUploadResult),
+) (<-chan preparedItem, <-chan struct{}) {
+	bufCap := max(512, p.window.ceiling*16)
 	ready := make(chan preparedItem, bufCap)
 	done := make(chan struct{})
 
-	if o.ForceUpload || a == nil {
+	if o.ForceUpload || len(apis) == 0 {
 		go func() {
 			defer close(done)
 			defer close(ready)
@@ -349,8 +387,15 @@ func (p *pipeline) startPrecheck(
 		return ready, done
 	}
 
-	toHash := make(chan UploadWorkItem, 128)
-	hashed := make(chan hashedCandidate, hashBatchMax*2)
+	totalSingles := 0
+	for _, item := range items {
+		if item.Kind == UploadWorkSingle && item.Single != nil {
+			totalSingles++
+		}
+	}
+
+	toHash := make(chan UploadWorkItem, 256)
+	hashed := make(chan hashedCandidate, 1024)
 
 	// Stage A: feed ordinary single items to hash workers; Live Photos pass through unchanged.
 	go func() {
@@ -407,14 +452,41 @@ func (p *pipeline) startPrecheck(
 		close(hashed)
 	}()
 
-	// Stage C: batch aggregator sending up to 100 hashes per RPC.
+	// Stage C: adaptive multi-tier batch coordinator (5x5 / 4x25 / 3x125 / 2x250 / 1x500).
 	go func() {
 		defer close(done)
 		defer close(ready)
 		defer p.report.ThreadStatus(ThreadStatus{WorkerID: hashBatchWorkerID, Status: "idle"})
 
+		var seenMu sync.Mutex
 		seenNewHash := make(map[string]bool)
-		flushBatch := func(batch []hashedCandidate) {
+
+		apiPool := make(chan *Api, len(apis))
+		for _, client := range apis {
+			apiPool <- client
+		}
+		multiClients := len(apis) > 1
+
+		var inFlight atomic.Int32
+		doneNotify := make(chan struct{}, 1)
+		notifyDone := func() {
+			select {
+			case doneNotify <- struct{}{}:
+			default:
+			}
+		}
+
+		var batchWG sync.WaitGroup
+		runBatch := func(batch []hashedCandidate, client *Api, tier hashBatchTier) {
+			defer batchWG.Done()
+			defer func() {
+				if multiClients {
+					apiPool <- client
+				}
+				inFlight.Add(-1)
+				notifyDone()
+			}()
+
 			if len(batch) == 0 || ctx.Err() != nil {
 				return
 			}
@@ -439,13 +511,14 @@ func (p *pipeline) startPrecheck(
 				return
 			}
 
+			active := max(1, int(inFlight.Load()))
 			p.report.ThreadStatus(ThreadStatus{
 				WorkerID: hashBatchWorkerID,
 				Status:   "checking",
-				Message:  fmt.Sprintf("批量查重 %d 项…", len(valid)),
+				Message:  fmt.Sprintf("批量查重 %d 项（%d/%d路）…", len(valid), active, tier.concurrency),
 			})
 
-			matches, err := a.findRemoteMediaByHashes(ctx, hashes, rpcCheck)
+			matches, err := client.findRemoteMediaByHashes(ctx, hashes, rpcCheck)
 			if ctx.Err() != nil {
 				return
 			}
@@ -488,10 +561,10 @@ func (p *pipeline) startPrecheck(
 					})
 					continue
 				}
-				// If an identical local hash was already dispatched as a new upload in this run,
-				// force a re-check after fileJob.lock unlocks so we reuse its MediaKey cleanly.
+				seenMu.Lock()
 				alreadyInRun := seenNewHash[hHex]
 				seenNewHash[hHex] = true
+				seenMu.Unlock()
 				select {
 				case <-ctx.Done():
 					return
@@ -500,23 +573,29 @@ func (p *pipeline) startPrecheck(
 			}
 		}
 
+		remaining := totalSingles
 		for {
 			var batch []hashedCandidate
 			select {
 			case <-ctx.Done():
+				batchWG.Wait()
 				return
 			case first, ok := <-hashed:
 				if !ok {
+					batchWG.Wait()
 					return
 				}
 				batch = append(batch, first)
 			}
+
+			tier := selectHashBatchTier(max(remaining, len(hashed)+len(batch)))
 			timer := time.NewTimer(hashBatchWait)
 		collect:
-			for len(batch) < hashBatchMax {
+			for len(batch) < tier.batchSize {
 				select {
 				case <-ctx.Done():
 					timer.Stop()
+					batchWG.Wait()
 					return
 				case <-timer.C:
 					break collect
@@ -528,7 +607,33 @@ func (p *pipeline) startPrecheck(
 				}
 			}
 			timer.Stop()
-			flushBatch(batch)
+			remaining = max(0, remaining-len(batch))
+
+			// Wait until active check concurrency is below the tier limit
+			for int(inFlight.Load()) >= tier.concurrency {
+				select {
+				case <-ctx.Done():
+					batchWG.Wait()
+					return
+				case <-doneNotify:
+				}
+			}
+
+			var client *Api
+			if multiClients {
+				select {
+				case <-ctx.Done():
+					batchWG.Wait()
+					return
+				case client = <-apiPool:
+				}
+			} else {
+				client = apis[0]
+			}
+
+			inFlight.Add(1)
+			batchWG.Add(1)
+			go runBatch(batch, client, tier)
 		}
 	}()
 

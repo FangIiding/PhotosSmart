@@ -68,6 +68,10 @@ func configureDirect(t *http.Transport) error {
 		}
 		if ip, ok := ctx.Value(uploadIPKey{}).(string); ok && host == uploadHost {
 			target, sni = ip, host
+		} else if host == "photosdata-pa.googleapis.com" && smart != nil {
+			if ip := smart.pickRPCIP(); ip != "" {
+				target, sni = ip, host
+			}
 		}
 		cfg := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: sni, VerifyConnection: func(cs tls.ConnectionState) error {
 			return cs.PeerCertificates[0].VerifyHostname(host)

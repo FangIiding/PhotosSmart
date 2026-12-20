@@ -289,3 +289,117 @@ func TestSendGroupUsesSingleBatchLookupOn409(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectHashBatchTier(t *testing.T) {
+	cases := []struct {
+		backlog int
+		wantSz  int
+		wantCon int
+	}{
+		{1, 5, 5},
+		{19, 5, 5},
+		{20, 25, 4},
+		{99, 25, 4},
+		{100, 125, 3},
+		{199, 125, 3},
+		{200, 250, 2},
+		{399, 250, 2},
+		{400, 500, 1},
+		{1000, 500, 1},
+	}
+	for _, tc := range cases {
+		got := selectHashBatchTier(tc.backlog)
+		if got.batchSize != tc.wantSz || got.concurrency != tc.wantCon {
+			t.Fatalf("backlog=%d: got (%d, %d), want (%d, %d)", tc.backlog, got.batchSize, got.concurrency, tc.wantSz, tc.wantCon)
+		}
+	}
+}
+
+type slowConcurrentAlbumMock struct {
+	mu           sync.Mutex
+	inFlight     int
+	maxInFlight  int
+	maxAddBatch  int
+	createdByDir map[string]int
+	addedTotal   int
+}
+
+func (m *slowConcurrentAlbumMock) CreateAlbum(name string, keys []string) (string, error) {
+	m.mu.Lock()
+	m.inFlight++
+	if m.inFlight > m.maxInFlight {
+		m.maxInFlight = m.inFlight
+	}
+	if m.createdByDir == nil {
+		m.createdByDir = map[string]int{}
+	}
+	m.createdByDir[name]++
+	m.addedTotal += len(keys)
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.inFlight--
+		m.mu.Unlock()
+	}()
+	return "AF1Qip-" + name, nil
+}
+
+func (m *slowConcurrentAlbumMock) AddMediaToAlbum(_ string, keys []string) error {
+	m.mu.Lock()
+	m.inFlight++
+	if m.inFlight > m.maxInFlight {
+		m.maxInFlight = m.inFlight
+	}
+	if len(keys) > m.maxAddBatch {
+		m.maxAddBatch = len(keys)
+	}
+	m.addedTotal += len(keys)
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.inFlight--
+		m.mu.Unlock()
+	}()
+	return nil
+}
+
+func TestSyncAlbumsPoolNonBlockingAnd500Batch(t *testing.T) {
+	if os.PathSeparator != '\\' {
+		t.Skip("Windows DPAPI required")
+	}
+	db, err := openJournal(filepath.Join(t.TempDir(), "multi-album.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	mock := &slowConcurrentAlbumMock{}
+	q := newAlbumQueue()
+	base := t.TempDir()
+	// Push 600 items into albumA and 100 each into albumB/albumC without any consumer running yet -> proves Push never blocks!
+	for i := 0; i < 600; i++ {
+		q.Push(FileUploadResult{MediaKey: fmt.Sprintf("a-%d", i), Path: filepath.Join(base, "albumA", "p.jpg")})
+	}
+	for i := 0; i < 100; i++ {
+		q.Push(FileUploadResult{MediaKey: fmt.Sprintf("b-%d", i), Path: filepath.Join(base, "albumB", "p.jpg")})
+		q.Push(FileUploadResult{MediaKey: fmt.Sprintf("c-%d", i), Path: filepath.Join(base, "albumC", "p.jpg")})
+	}
+	q.Close()
+
+	apis := []albumWriter{mock, mock, mock}
+	opts := UploadOptions{AlbumAutoMode: true, Api: ApiOptions{Account: "pool@example.com"}}
+	if failed := syncAlbumsPool(context.Background(), db, apis, opts, q, NopReporter{}); failed {
+		t.Fatal("syncAlbumsPool failed")
+	}
+	if mock.addedTotal != 800 {
+		t.Fatalf("expected 800 total items added, got %d", mock.addedTotal)
+	}
+	for _, name := range []string{"albumA", "albumB", "albumC"} {
+		if mock.createdByDir[name] != 1 {
+			t.Fatalf("album %s created %d times, want 1", name, mock.createdByDir[name])
+		}
+	}
+	if mock.maxAddBatch < 500 {
+		t.Fatalf("expected album batch size up to 500 for 600-item album, got maxAddBatch=%d", mock.maxAddBatch)
+	}
+}

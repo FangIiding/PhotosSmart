@@ -12,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"app/generated"
@@ -37,6 +38,7 @@ type Api struct {
 	language          string
 	authData          string
 	client            *http.Client
+	authMu            sync.Mutex
 	authResponseCache map[string]string
 	commitEndpoint    string
 	commitRetryConfig *RetryConfig
@@ -131,6 +133,8 @@ func newAPIFromCredential(credentials string, proxy string) (*Api, error) {
 }
 
 func (a *Api) BearerToken() (string, error) {
+	a.authMu.Lock()
+	defer a.authMu.Unlock()
 	expiryStr := a.authResponseCache["Expiry"]
 	expiry, err := strconv.ParseInt(expiryStr, 10, 64)
 	if err != nil {
