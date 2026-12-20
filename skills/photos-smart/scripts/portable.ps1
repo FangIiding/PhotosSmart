@@ -1,8 +1,8 @@
 param([Parameter(Mandatory)][string]$Directory, [string]$Archive)
 $ErrorActionPreference = "Stop"
-$version = "v0.11.1-portable.1"
-$zipHash = "CD6AC9ED5EEF6AAB786FBBCA3585657072CB3F2B079B7861E8E755D918398B4D"
-$exeHash = "CB53A2A9D57BF74849E668608633B677B396D919E8F9EF0013885AC3676F0C20"
+$version = "v0.12.0"
+$zipHash = "61B76A9D60BB2FA2BD263369C497830C96C23B10A5B4D49BB4954DC72D364048"
+$exeHash = "5B52AE30A5022D192B35D43003F54B881D2302426A64DE9AD3F9A82CB03B29B8"
 $target = Join-Path $Directory "PhotosSmart.exe"
 if (Test-Path -LiteralPath $target) {
     if ((Get-FileHash -LiteralPath $target).Hash -ne $exeHash) { throw "Different executable already exists" }

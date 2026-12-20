@@ -9,6 +9,8 @@ description: 使用和维护 PhotosSmart（Windows Google 相册智能直传客�
 
 技能目录包含操作指南和辅助脚本。程序与源码由 [PhotosSmart 仓库](https://github.com/FangIiding/PhotosSmart) 提供。独立安装技能后，脚本和参考文档仍相对于本文件定位，不依赖仓库在上级目录。要改代码时先确认工作区包含 go.mod、build.ps1 和 frontend/package.json，缺少源码且用户要求开发时再克隆仓库。
 
+接手开发或排查 429 时先读[版本交接与实测记录](references/handoff.md)，了解程序现状、验证范围和待办。
+
 ## 从任务进入
 
 | 用户目标 | 读取资料和第一步 | 完成条件 |

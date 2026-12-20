@@ -2,6 +2,10 @@
 
 面向 Windows 的非官方 Google 相册批量上传客户端，基于 [xob0t/gotohp](https://github.com/xob0t/gotohp) 修改。项目与 Google 无隶属关系。
 
+[下载 v0.12.0](https://github.com/FangIiding/PhotosSmart/releases/tag/v0.12.0) · [更新记录](CHANGELOG.md) · [Gemini 交接](GEMINI.md) · [架构、实测与待办](skills/photos-smart/references/handoff.md)
+
+**已知问题**　大批量查重可能触发 HTTP 429。当前尚未统一控制每分钟请求数。遇到持续限流时先暂停，按服务端提示等待，再恢复任务。
+
 ## 便携版快速开始
 
 Windows x64 用户只需要 PhotosSmart.exe。放到单独的可写目录，双击启动。依赖系统已有的 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)，不需要额外下载规则文件、Go、Node.js 或 Python。
@@ -12,7 +16,7 @@ Windows x64 用户只需要 PhotosSmart.exe。放到单独的可写目录，双�
 | --- | --- |
 | Data/Accounts | Windows DPAPI 加密的本地账号 |
 | Data/Config | 上传偏好与线路设置 |
-| Data/Resume | 加密的续传会话 |
+| Data/Resume | 分片会话、任务快照和相册记录。含敏感数据，请勿分享 |
 | Data/Cache | WebView2 运行时缓存，正常退出时尝试清理 |
 
 「清除所有本地账号」经确认后删除此副本的账号和断点，不会删除云端文件或撤销浏览器登录。退出后删除本程序专用目录即可删除本地应用数据。请不要将其他文件存入 Data。异常退出、文件占用或外部浏览器可能留下缓存和系统记录。
@@ -22,7 +26,8 @@ Windows x64 用户只需要 PhotosSmart.exe。放到单独的可写目录，双�
 ## 功能
 
 - 拖放照片、视频和文件夹，支持按文件夹名称创建相册。
-- 默认先计算文件 SHA-1，再向所选账号的图库查重。查重接口出错时仍可能继续上传。
+- 默认先计算文件 SHA-1，再向所选账号的图库查重。便携版普通文件查重失败时会报告错误。
+- 普通媒体最多 50 项合并提交，相册增量写入。每个账号保留最近一个批次的恢复快照。
 - 四档多文件并发、总上传限速、线路测速、故障隔离和自动换线。
 - 每个文件按顺序上传 16 MiB 分片，断线后查询服务端确认的位置。断点会话使用 Windows DPAPI 保护。
 
