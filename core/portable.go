@@ -146,7 +146,7 @@ func (g *ConfigManager) ClearLocalAccounts() error {
 		return e
 	}
 	for _, f := range entries {
-		if !f.IsDir() && strings.HasSuffix(f.Name(), ".session") && len(f.Name()) == 72 {
+		if !f.IsDir() && ((strings.HasSuffix(f.Name(), ".session") && len(f.Name()) == 72) || f.Name() == "tasks.db" || f.Name() == "tasks.db-wal" || f.Name() == "tasks.db-shm" || f.Name() == "tasks.db-journal") {
 			if e = os.Remove(filepath.Join(resumeDir(), f.Name())); e != nil {
 				return errors.New("账号已清除，有断点文件未清理")
 			}

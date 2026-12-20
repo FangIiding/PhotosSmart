@@ -1,4 +1,5 @@
 import { Clipboard, Events } from "@wailsio/runtime";
+import { toast } from "vue-sonner";
 import { reactive } from "vue";
 import {
   recordUploadResult,
@@ -129,6 +130,8 @@ class UploadManager {
   private setupEventListeners() {
     // Handle upload start
     Events.On("uploadStart", (event: { data: UploadBatchStart }) => {
+      this.state.albumStatus = null;
+      this.state.isCreatingAlbum = false;
       this.state.totalFiles = event.data.Total;
       this.state.totalBytes = event.data.TotalBytes; // May be 0 initially
       this.state.uploadedFiles = 0;
@@ -158,6 +161,9 @@ class UploadManager {
     });
 
     Events.On("uploadWarning", (event: { data: PreflightWarning }) => {
+      if (event.data.Code === "scan_notice") {
+        toast.warning("文件扫描提示", { description: event.data.Message, duration: 15000 });
+      }
       this.state.warnings.push(event.data);
       if (!isSkippedUploadWarning(event.data.Code)) {
         this.state.results.warnings.push({
@@ -188,6 +194,9 @@ class UploadManager {
     // Handle file status updates
     Events.On("FileStatus", (event: { data: FileUploadResult }) => {
       const { Path, Paths } = event.data;
+      if (event.data.IsError && !Path && this.state.totalFiles === 0) {
+        toast.error("无法读取拖入的文件或目录，请检查访问权限。", { duration: 15000 });
+      }
 
       this.state.uploadedFiles += recordUploadResult(this.state.results, event.data);
       if (!event.data.IsError) {
@@ -245,7 +254,7 @@ class UploadManager {
     this.state.threads.forEach((thread) => {
       if (thread.Status === 'uploading' && thread.BytesTotal > 0) {
         activeUploadedBytes += thread.BytesUploaded;
-      } else if (thread.Status === 'finalizing' && thread.FilePath) {
+      } else if ((thread.Status === 'finalizing' || thread.Status === 'queued') && thread.FilePath) {
         activeUploadedBytes += this.fileBytes.get(thread.FilePath) ?? 0;
       }
     });

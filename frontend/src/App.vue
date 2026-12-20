@@ -39,6 +39,11 @@ const pendingFiles = ref<string[]>([])
 const pendingFileCount = ref(0)
 
 const selectedOption = ref('')
+const resumeLast = async () => {
+  if (selectedOption.value && window.confirm('按当前账号恢复上次中断的批次或重试失败文件。将重新查重，保留原件，按上次的相册设置处理。请确认原文件未变化。')) {
+    await Events.Emit('resumeLast',selectedOption.value)
+  }
+}
 const options = ref<string[]>([])
 const accountNeedsTokenBinding = ref<Record<string, boolean>>({})
 const albumNameOrKey = ref('')
@@ -227,7 +232,9 @@ const albumErrorHandler = (e: Event) => {
   const event = e as CustomEvent<{ AlbumName: string; Error: string }>
   const { AlbumName, Error } = event.detail
   // Check if it's a 404 error (album key not found)
-  if (Error.includes('404')) {
+  if (!AlbumName) {
+    toast.error(Error)
+  } else if (Error.includes('404')) {
     toast.error('找不到相册', {
       description: `The album key "${AlbumName}" does not exist or is invalid.`,
     })
@@ -447,6 +454,7 @@ onUnmounted(() => {
           </div>
 
           <NetworkPanel />
+          <Button variant="outline" @click="resumeLast">恢复上次任务 / 重试失败文件</Button>
           <Sheet>
             <SheetTrigger>
               <Button

@@ -8,6 +8,7 @@ import (
 )
 
 func init() {
+	application.RegisterEvent[string]("resumeLast")
 	application.RegisterEvent[core.AlbumStatus]("albumProgress")
 	application.RegisterEvent[core.AlbumStatus]("albumComplete")
 	application.RegisterEvent[core.AlbumError]("albumError")

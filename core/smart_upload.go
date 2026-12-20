@@ -267,6 +267,9 @@ func (a *Api) smartUpload(ctx context.Context, path, tok string, info os.FileInf
 		p.Lock()
 		switchIP := p.cfg.Switch
 		p.Unlock()
+		if a.job != nil {
+			a.job.fail()
+		}
 		if !switchIP && bad {
 			return zero, e
 		}
@@ -275,6 +278,12 @@ func (a *Api) smartUpload(ctx context.Context, path, tok string, info os.FileInf
 			prev = l.IP
 		}
 		if i < 6 {
+			if a.job != nil {
+				if e := a.job.pauseRetry(ctx, min(i-1, 4)); e != nil {
+					return zero, e
+				}
+				continue
+			}
 			select {
 			case <-ctx.Done():
 				return zero, ctx.Err()

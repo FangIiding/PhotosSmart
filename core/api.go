@@ -23,6 +23,7 @@ import (
 const photosCreateMediaItemsEndpoint = "https://photosdata-pa.googleapis.com/6439526531001121323/16538846908252377752"
 
 type Api struct {
+	job               *fileJob
 	check             checkpoint
 	transferLabel     string
 	androidAPIVersion int64
@@ -621,6 +622,10 @@ func (a *Api) CommitUpload(
 		return "", fmt.Errorf("failed to marshal protobuf: %w", err)
 	}
 
+	if a.job != nil {
+		a.job.payload = serializedData
+		return "", errQueued
+	}
 	return a.commitSerialized(serializedData)
 }
 
@@ -699,6 +704,9 @@ func (a *Api) doCommitRequest(serializedData []byte) (mediaKey string, retryable
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := ReadResponseBody(resp)
+		if resp.StatusCode == http.StatusConflict {
+			return "", false, errConflict
+		}
 		return "", ShouldRetry(resp, nil), fmt.Errorf("request failed with status %d: %s", resp.StatusCode, string(body))
 	}
 

@@ -24,8 +24,10 @@ const statusConfig = computed(() => {
       return { color: 'text-cyan-500', bg: 'bg-cyan-500/10', label: '计算指纹' }
     case 'checking':
       return { color: 'text-yellow-500', bg: 'bg-yellow-500/10', label: '云端查重' }
+    case 'queued':
+      return { color: 'text-amber-500', bg: 'bg-amber-500/10', label: '排队提交' }
     case 'finalizing':
-      return { color: 'text-purple-500', bg: 'bg-purple-500/10', label: '正在提交' }
+      return { color: 'text-purple-500', bg: 'bg-purple-500/10', label: props.thread.Attempt ? '核对入库' : '正在提交' }
     default:
       return { color: 'text-muted-foreground', bg: 'bg-muted', label: props.thread.Status }
   }

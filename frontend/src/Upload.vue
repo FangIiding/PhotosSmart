@@ -28,10 +28,20 @@ onUnmounted(() => {
   }
 })
 
+const counts = computed(() => {
+  const c = { transfer: 0, waiting: 0, commit: 0, check: 0, preparing: 0 }
+  for (const t of state.threads.values()) {
+    if (t.Status === 'queued') c.waiting++
+    else if (t.Status === 'finalizing') t.Attempt ? c.check++ : c.commit++
+    else if (t.Status === 'uploading') c.transfer++
+    else if (t.Status === 'hashing' || t.Status === 'checking') c.preparing++
+  }
+  return c
+})
 const threadsList = computed(() => {
   return Array.from(state.threads.values())
-    .filter(thread => thread.Status !== 'idle')
-    .sort((a, b) => a.WorkerID - b.WorkerID)
+    .filter(thread => thread.Status !== 'idle' && thread.Status !== 'queued')
+    .sort((a, b) => Number(a.Status === 'finalizing') - Number(b.Status === 'finalizing') || a.WorkerID - b.WorkerID)
 })
 
 const progressPercent = computed(() => {
@@ -175,7 +185,7 @@ function warningFiles(paths: string[]): string {
     <NetworkPanel compact />
     <div class="flex-1 min-h-0 mb-3">
       <p class="text-xs text-muted-foreground mb-1.5">
-        活跃任务 ({{ threadsList.length }})
+        准备 {{ counts.preparing }} · 上传 {{ counts.transfer }} · 排队 {{ counts.waiting }} · 提交 {{ counts.commit }} · 核对 {{ counts.check }}
       </p>
       <ScrollArea class="h-[calc(100%-20px)]">
         <div class="space-y-1.5 pr-3">

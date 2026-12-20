@@ -120,7 +120,7 @@ func (p *scheduler) state() string {
 	for _, l := range a[:min(len(a), p.cfg.Threads/2)] {
 		l.Selected = true
 	}
-	b, _ := json.Marshal(map[string]any{"settings": p.cfg, "lanes": p.lanes, "testing": p.testing, "note": p.note})
+	b, _ := json.Marshal(map[string]any{"settings": p.cfg, "lanes": p.lanes, "testing": p.testing, "note": p.note, "window": currentWindow.Load()})
 	return string(b)
 }
 func (g *ConfigManager) NetworkState() string { return smart.state() }

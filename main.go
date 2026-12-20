@@ -101,6 +101,11 @@ func runGUI() {
 
 	uploadManager := core.NewUploadManager(gui.NewWailsReporter(wailsApp), wailsApp.Logger)
 
+	wailsApp.Event.On("resumeLast", func(e *application.CustomEvent) {
+		if account, ok := e.Data.(string); ok {
+			go uploadManager.ResumeLast(account)
+		}
+	})
 	// Listen for upload cancel event
 	wailsApp.Event.On("uploadCancel", func(e *application.CustomEvent) {
 		uploadManager.Cancel()

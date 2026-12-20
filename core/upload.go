@@ -123,6 +123,9 @@ type ThreadStatus struct {
 // the manager's UploadReporter; UploadStop marks the end of the run.
 func (m *UploadManager) Upload(paths []string, opts UploadOptions) {
 	opts = opts.normalized()
+	if smart != nil && portableDir != "" && opts.Api.Account == "" {
+		opts.Api.Account = currentConfig().Account.Selected
+	}
 	m.mu.Lock()
 	if m.running {
 		m.mu.Unlock()
@@ -138,7 +141,8 @@ func (m *UploadManager) Upload(paths []string, opts UploadOptions) {
 	// be cancelled from the UI.
 	m.reporter.UploadStart(UploadBatchStart{})
 
-	targetPaths, err := filterGooglePhotosFilesWithCancel(paths, opts, m.isCancelled)
+	var stats scanStats
+	targetPaths, err := filterGooglePhotosFilesWithCancel(paths, opts, m.isCancelled, &stats)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			m.finish()
@@ -161,6 +165,9 @@ func (m *UploadManager) Upload(paths []string, opts UploadOptions) {
 	if m.isCancelled() {
 		m.finish()
 		return
+	}
+	if warning := stats.notice(len(targetPaths), len(workItems)); warning != nil {
+		preflightWarnings = append(preflightWarnings, *warning)
 	}
 	m.reportPreflight(len(workItems), preflightWarnings)
 
@@ -202,6 +209,10 @@ func (m *UploadManager) Upload(paths []string, opts UploadOptions) {
 	}
 	numWorkers := min(opts.Threads, len(workItems))
 
+	if smart != nil && portableDir != "" {
+		go m.runPipeline(workItems, opts, max(1, numWorkers))
+		return
+	}
 	// Create a worker pool for concurrent uploads
 	workChan := make(chan UploadWorkItem, len(workItems))
 	results := make(chan FileUploadResult, len(workItems))
@@ -417,7 +428,31 @@ func isSupportedByGooglePhotos(filename string) bool {
 	return supportedFormats[ext[1:]]
 }
 
-func scanDirectoryForFiles(path string, recursive bool, excludePattern string, cancelled func() bool) ([]string, error) {
+type scanStats struct {
+	skippedDirs, unreadable, unsupported int
+}
+
+func (s scanStats) notice(files, tasks int) *PreflightWarning {
+	if tasks > 0 && s.unreadable == 0 {
+		return nil
+	}
+	msg := fmt.Sprintf("扫描到 %d 个候选文件，生成 %d 个上传任务。", files, tasks)
+	if s.skippedDirs > 0 {
+		msg += fmt.Sprintf("未进入 %d 个子目录，请检查「上传设置 → 包含子文件夹」及排除设置。", s.skippedDirs)
+	}
+	if s.unreadable > 0 {
+		msg += fmt.Sprintf("%d 个子目录读取失败，请检查访问权限。", s.unreadable)
+	}
+	if s.unsupported > 0 {
+		msg += fmt.Sprintf("%d 个文件格式不支持。", s.unsupported)
+	}
+	if files > 0 && tasks == 0 {
+		msg += "请检查动态照片配对和跳过设置。"
+	}
+	return &PreflightWarning{Code: "scan_notice", Message: msg, Paths: []string{}}
+}
+
+func scanDirectoryForFiles(path string, recursive bool, excludePattern string, cancelled func() bool, stats *scanStats) ([]string, error) {
 	var files []string
 
 	if cancelled != nil && cancelled() {
@@ -434,15 +469,17 @@ func scanDirectoryForFiles(path string, recursive bool, excludePattern string, c
 		}
 		fullPath := filepath.Join(path, entry.Name())
 		if entry.IsDir() {
-			if excludePattern != "" && entry.Name() == excludePattern {
+			if !recursive || (excludePattern != "" && entry.Name() == excludePattern) {
+				stats.skippedDirs++
 				continue
 			}
 			if recursive {
-				subFiles, err := scanDirectoryForFiles(fullPath, recursive, excludePattern, cancelled)
+				subFiles, err := scanDirectoryForFiles(fullPath, recursive, excludePattern, cancelled, stats)
 				if err != nil {
 					if errors.Is(err, context.Canceled) {
 						return nil, err
 					}
+					stats.unreadable++
 					continue
 				}
 				files = append(files, subFiles...)
@@ -458,10 +495,10 @@ func scanDirectoryForFiles(path string, recursive bool, excludePattern string, c
 // FilterGooglePhotosFiles expands paths into the files that would be uploaded
 // under opts: directories are scanned, unsupported files dropped, duplicates removed.
 func FilterGooglePhotosFiles(paths []string, opts UploadOptions) ([]string, error) {
-	return filterGooglePhotosFilesWithCancel(paths, opts, nil)
+	return filterGooglePhotosFilesWithCancel(paths, opts, nil, &scanStats{})
 }
 
-func filterGooglePhotosFilesWithCancel(paths []string, opts UploadOptions, cancelled func() bool) ([]string, error) {
+func filterGooglePhotosFilesWithCancel(paths []string, opts UploadOptions, cancelled func() bool, stats *scanStats) ([]string, error) {
 	var supportedFiles []string
 	type seenUploadFile struct {
 		canonicalPath string
@@ -470,6 +507,7 @@ func filterGooglePhotosFilesWithCancel(paths []string, opts UploadOptions, cance
 	seenFiles := make(map[string][]seenUploadFile)
 	appendFile := func(path string, info os.FileInfo) {
 		if !opts.DisableUnsupportedFilesFilter && !isSupportedByGooglePhotos(path) {
+			stats.unsupported++
 			return
 		}
 		canonicalPath := canonicalUploadPath(path)
@@ -503,7 +541,7 @@ func filterGooglePhotosFilesWithCancel(paths []string, opts UploadOptions, cance
 		}
 
 		if fileInfo.IsDir() {
-			files, err := scanDirectoryForFiles(path, opts.Recursive, opts.ExcludePattern, cancelled)
+			files, err := scanDirectoryForFiles(path, opts.Recursive, opts.ExcludePattern, cancelled, stats)
 			if err != nil {
 				return nil, fmt.Errorf("error scanning directory %s: %w", path, err)
 			}
@@ -573,6 +611,11 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
 
 	sha1_hash_b64 := base64.StdEncoding.EncodeToString([]byte(sha1_hash_bytes))
 
+	if api.job != nil {
+		if err := api.job.lock(ctx, sha1_hash_bytes, opts); err != nil {
+			return "", err
+		}
+	}
 	// Stage 2: Checking if exists in library
 	if !opts.ForceUpload {
 		reporter.ThreadStatus(ThreadStatus{
@@ -585,6 +628,9 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
 
 		mediakey, err = api.FindRemoteMediaByHash(sha1_hash_bytes)
 		if err != nil {
+			if api.job != nil {
+				return "", fmt.Errorf("查重失败: %w", err)
+			}
 			// Non-fatal: log via callback and continue with upload
 			reporter.ThreadStatus(ThreadStatus{
 				WorkerID: workerID,
@@ -611,6 +657,11 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
 		}
 	}
 
+	if api.job != nil && !opts.ForceUpload {
+		if err := api.job.restore(); err != nil {
+			return "", err
+		}
+	}
 	fileInfo, err := os.Stat(filePath)
 	if err != nil {
 		return "", fmt.Errorf("error getting file info: %w", err)
@@ -657,6 +708,9 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
 		})
 	}
 
+	if api.job != nil {
+		api.job.transferStarted = true
+	}
 	finalizeToken, err := api.UploadFileWithProgress(ctx, filePath, token, progressCallback)
 	if err != nil {
 		return "", fmt.Errorf("error uploading file: %w", err)
@@ -666,14 +720,16 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
 		return "", fmt.Errorf("error decoding upload finalize token: %w", err)
 	}
 
-	// Stage 4: Finalizing
-	reporter.ThreadStatus(ThreadStatus{
-		WorkerID: workerID,
-		Status:   "finalizing",
-		FilePath: filePath,
-		FileName: fileName,
-		Message:  "Committing upload...",
-	})
+	// The portable dispatcher reports the actual handoff and request separately.
+	if api.job == nil {
+		reporter.ThreadStatus(ThreadStatus{
+			WorkerID: workerID,
+			Status:   "finalizing",
+			FilePath: filePath,
+			FileName: fileName,
+			Message:  "Committing upload...",
+		})
+	}
 
 	mediaKey, err := api.CommitUpload(commitToken, fileInfo.Name(), sha1_hash_bytes, uploadTimestamp)
 	if err != nil {
