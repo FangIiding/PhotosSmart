@@ -626,8 +626,11 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
 			Message:  "Checking if file exists in library...",
 		})
 
-		mediakey, err = api.FindRemoteMediaByHash(sha1_hash_bytes)
+		mediakey, err = api.FindRemoteMediaByHashContext(ctx, sha1_hash_bytes)
 		if err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
 			if api.job != nil {
 				return "", fmt.Errorf("查重失败: %w", err)
 			}

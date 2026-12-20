@@ -16,6 +16,33 @@ type livePhotoUploadAPI interface {
 	ReconcileLivePhoto(input LivePhotoReconcileRequest) (string, error)
 }
 
+type livePhotoContextAPI interface {
+	FindRemoteMediaByHashContext(ctx context.Context, hash []byte) (string, error)
+	CommitLivePhotoContext(ctx context.Context, input LivePhotoCreateRequest) (string, error)
+	ReconcileLivePhotoContext(ctx context.Context, input LivePhotoReconcileRequest) (string, error)
+}
+
+func livePhotoFindHash(ctx context.Context, api livePhotoUploadAPI, hash []byte) (string, error) {
+	if ctxAPI, ok := api.(livePhotoContextAPI); ok {
+		return ctxAPI.FindRemoteMediaByHashContext(ctx, hash)
+	}
+	return api.FindRemoteMediaByHash(hash)
+}
+
+func livePhotoCommit(ctx context.Context, api livePhotoUploadAPI, input LivePhotoCreateRequest) (string, error) {
+	if ctxAPI, ok := api.(livePhotoContextAPI); ok {
+		return ctxAPI.CommitLivePhotoContext(ctx, input)
+	}
+	return api.CommitLivePhoto(input)
+}
+
+func livePhotoReconcile(ctx context.Context, api livePhotoUploadAPI, input LivePhotoReconcileRequest) (string, error) {
+	if ctxAPI, ok := api.(livePhotoContextAPI); ok {
+		return ctxAPI.ReconcileLivePhotoContext(ctx, input)
+	}
+	return api.ReconcileLivePhoto(input)
+}
+
 type LivePhotoUploadOptions struct {
 	Policy                     LivePhotoCommitPolicy
 	DeleteFromHost             bool
@@ -65,11 +92,11 @@ func uploadLivePhotoWithCallback(
 		FileName: displayName,
 		Message:  "Checking both Live Photo components...",
 	})
-	photoRemoteKey, photoCheckErr := api.FindRemoteMediaByHash(photoSHA1)
-	videoRemoteKey, videoCheckErr := api.FindRemoteMediaByHash(videoSHA1)
+	photoRemoteKey, photoCheckErr := livePhotoFindHash(ctx, api, photoSHA1)
 	if photoCheckErr != nil {
 		return "", false, fmt.Errorf("check Live Photo still deduplication: %w", photoCheckErr)
 	}
+	videoRemoteKey, videoCheckErr := livePhotoFindHash(ctx, api, videoSHA1)
 	if videoCheckErr != nil {
 		return "", false, fmt.Errorf("check Live Photo video deduplication: %w", videoCheckErr)
 	}
@@ -137,7 +164,7 @@ func uploadLivePhotoWithCallback(
 		FileName: displayName,
 		Message:  "Committing linked Live Photo...",
 	})
-	mediaKey, err = api.CommitLivePhoto(LivePhotoCreateRequest{
+	mediaKey, err = livePhotoCommit(ctx, api, LivePhotoCreateRequest{
 		PhotoToken:       photoToken,
 		VideoToken:       videoToken,
 		FileName:         photoInfo.Name(),
@@ -214,7 +241,7 @@ func reconcileExistingLivePhoto(
 		FileName: displayName,
 		Message:  "Updating existing photo to Live...",
 	})
-	mediaKey, err := api.ReconcileLivePhoto(LivePhotoReconcileRequest{
+	mediaKey, err := livePhotoReconcile(ctx, api, LivePhotoReconcileRequest{
 		VideoToken:       videoToken,
 		FileName:         videoInfo.Name(),
 		PhotoSHA1:        photoSHA1,

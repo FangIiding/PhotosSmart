@@ -35,6 +35,11 @@ type albumWriter interface {
 	CreateAlbum(string, []string) (string, error)
 	AddMediaToAlbum(string, []string) error
 }
+
+type albumContextWriter interface {
+	CreateAlbumContext(context.Context, string, []string) (string, error)
+	AddMediaToAlbumContext(context.Context, string, []string) error
+}
 type albumBatch struct {
 	group, name string
 	keys        []string
@@ -45,7 +50,7 @@ type albumBatch struct {
 
 var errUnconfirmed = errors.New("相册写入结果待确认，已停止重复请求")
 
-func (b *albumBatch) flush(db *sql.DB, api albumWriter, report UploadReporter) error {
+func (b *albumBatch) flush(ctx context.Context, db *sql.DB, api albumWriter, report UploadReporter) error {
 	if len(b.keys) == 0 || b.blocked {
 		return nil
 	}
@@ -102,12 +107,32 @@ func (b *albumBatch) flush(db *sql.DB, api albumWriter, report UploadReporter) e
 			return e
 		}
 		if create {
-			remote, e = api.CreateAlbum(name, keys)
+			if ctxAPI, ok := api.(albumContextWriter); ok {
+				remote, e = ctxAPI.CreateAlbumContext(ctx, name, keys)
+			} else {
+				remote, e = api.CreateAlbum(name, keys)
+			}
 			if e == nil && remote != "" {
 				enc, e = protectSession([]byte(remote), true)
 			}
 		} else {
-			e = api.AddMediaToAlbum(remote, keys)
+			if ctxAPI, ok := api.(albumContextWriter); ok {
+				e = ctxAPI.AddMediaToAlbumContext(ctx, remote, keys)
+			} else {
+				e = api.AddMediaToAlbum(remote, keys)
+			}
+		}
+		if errors.Is(e, errRPCNotDispatched) {
+			// Request was cancelled before leaving the client; roll back the pre-inserted unconfirmed rows.
+			txRollback, rerr := db.Begin()
+			if rerr == nil {
+				_, _ = txRollback.Exec("DELETE FROM members WHERE album=? AND confirmed=0", id)
+				if create {
+					_, _ = txRollback.Exec("DELETE FROM albums WHERE id=? AND remote IS NULL", id)
+				}
+				_ = txRollback.Commit()
+			}
+			return e
 		}
 		if e != nil || remote == "" {
 			return errUnconfirmed
@@ -159,7 +184,10 @@ func syncAlbums(ctx context.Context, db *sql.DB, api albumWriter, o UploadOption
 		if ctx.Err() != nil {
 			return
 		}
-		if e := b.flush(db, api, r); e != nil {
+		if e := b.flush(ctx, db, api, r); e != nil {
+			if errors.Is(e, errRPCNotDispatched) || ctx.Err() != nil {
+				return
+			}
 			fail(b, e)
 		}
 	}

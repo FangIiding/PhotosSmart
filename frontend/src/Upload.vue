@@ -182,7 +182,7 @@ function warningFiles(paths: string[]): string {
       </div>
     </div>
 
-    <NetworkPanel compact />
+    <NetworkPanel compact class="mb-2.5" />
     <div class="flex-1 min-h-0 mb-3">
       <p class="text-xs text-muted-foreground mb-1.5">
         准备 {{ counts.preparing }} · 上传 {{ counts.transfer }} · 排队 {{ counts.waiting }} · 提交 {{ counts.commit }} · 核对 {{ counts.check }}

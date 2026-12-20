@@ -32,6 +32,7 @@ type profile struct {
 	Threads      int
 	Auto, Switch bool
 	Limit        float64
+	RPCLimit     int
 	Disabled     map[string]bool
 }
 type lane struct {
@@ -56,7 +57,7 @@ type scheduler struct {
 var smart *scheduler
 
 func newScheduler(dir string) *scheduler {
-	p := &scheduler{dir: dir, cfg: profile{16, true, true, 0, map[string]bool{"66.102.1.81": true, "66.102.1.84": true}}}
+	p := &scheduler{dir: dir, cfg: profile{Threads: 16, Auto: true, Switch: true, Limit: 0, RPCLimit: defaultRPCLimit, Disabled: map[string]bool{"66.102.1.81": true, "66.102.1.84": true}}}
 	for _, ip := range poolIPs {
 		p.lanes = append(p.lanes, &lane{IP: ip})
 	}
@@ -64,9 +65,13 @@ func newScheduler(dir string) *scheduler {
 		b, _ := os.ReadFile(filepath.Join(dir, "performance.json"))
 		var c profile
 		if json.Unmarshal(b, &c) == nil && validProfile(c) {
+			if c.RPCLimit == 0 {
+				c.RPCLimit = defaultRPCLimit
+			}
 			p.cfg = c
 		}
 	}
+	setGlobalRPCLimit(p.cfg.RPCLimit)
 	return p
 }
 func StartPerformance() error {
@@ -83,6 +88,9 @@ func validProfile(c profile) bool {
 		return false
 	}
 	if c.Disabled == nil || math.IsNaN(c.Limit) || c.Limit < 0 || c.Limit > 1000 || c.Limit > 0 && c.Limit < 0.1 {
+		return false
+	}
+	if c.RPCLimit != 0 && (c.RPCLimit < minRPCLimit || c.RPCLimit > maxRPCLimit) {
 		return false
 	}
 	for _, ip := range poolIPs {
@@ -120,14 +128,18 @@ func (p *scheduler) state() string {
 	for _, l := range a[:min(len(a), p.cfg.Threads/2)] {
 		l.Selected = true
 	}
-	b, _ := json.Marshal(map[string]any{"settings": p.cfg, "lanes": p.lanes, "testing": p.testing, "note": p.note, "window": currentWindow.Load()})
+	rpc := rpcStatsFor(currentConfig().Account.Selected)
+	b, _ := json.Marshal(map[string]any{"settings": p.cfg, "lanes": p.lanes, "testing": p.testing, "note": p.note, "window": currentWindow.Load(), "rpc": rpc})
 	return string(b)
 }
 func (g *ConfigManager) NetworkState() string { return smart.state() }
 func (g *ConfigManager) SaveNetwork(s string) error {
 	var c profile
 	if json.Unmarshal([]byte(s), &c) != nil || !validProfile(c) {
-		return errors.New("至少启用一个地址，限速必须为 0 或 0.1 至 1000 MB/s")
+		return errors.New("至少启用一个地址，限速为 0 或 0.1–1000 MB/s，RPC 配额为 60–480 次/分")
+	}
+	if c.RPCLimit == 0 {
+		c.RPCLimit = defaultRPCLimit
 	}
 	p := smart
 	p.Lock()
@@ -141,6 +153,7 @@ func (g *ConfigManager) SaveNetwork(s string) error {
 		return e
 	}
 	p.cfg = c
+	setGlobalRPCLimit(c.RPCLimit)
 	return nil
 }
 func (p *scheduler) take(ctx context.Context, avoid string) (*lane, error) {

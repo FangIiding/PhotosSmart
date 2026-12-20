@@ -155,6 +155,9 @@ func (p *pipeline) pauseRetry(ctx context.Context, n int) error {
 	}
 }
 func temporaryFailure(e error) bool {
+	if errors.Is(e, errRateLimited) || errors.Is(e, errServerTransient) {
+		return true
+	}
 	var ne net.Error
 	var te transferError
 	if errors.As(e, &ne) {
@@ -163,7 +166,7 @@ func temporaryFailure(e error) bool {
 	if errors.As(e, &te) {
 		return te.status >= 500 || te.status == 429
 	}
-	for _, v := range []string{"status 429", "status 5", "上传连接中断", "线路无进度超时", "读取上传结果失败"} {
+	for _, v := range []string{"status 429", "HTTP 429", "status 5", "HTTP 5", "上传连接中断", "线路无进度超时", "读取上传结果失败"} {
 		if strings.Contains(e.Error(), v) {
 			return true
 		}
@@ -217,27 +220,43 @@ func (j *fileJob) commit(ctx context.Context, worker int, path string) (string, 
 			return "", ctx.Err()
 		}
 		j.report.ThreadStatus(ThreadStatus{WorkerID: worker, Status: "finalizing", FilePath: path, FileName: filepath.Base(path), Message: "提交入库"})
-		key, retry, err := a.doCommitRequest(j.payload)
+		key, retry, err := a.doCommitRequestContext(ctx, j.payload)
 		if err == nil {
 			return key, nil
 		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		j.fail()
 		conflict := errors.Is(err, errConflict)
-		if !retry && !conflict && !strings.Contains(err.Error(), "accepted response") {
+		rateLimited := errors.Is(err, errRateLimited)
+		if !retry && !conflict && !rateLimited && !strings.Contains(err.Error(), "accepted response") {
 			return "", err
 		}
 		j.report.ThreadStatus(ThreadStatus{WorkerID: worker, Status: "finalizing", FilePath: path, FileName: filepath.Base(path), Message: "核对云端入库状态", Attempt: n + 1})
-		if e = j.pauseRetry(ctx, n); e != nil {
-			return "", e
+		if rateLimited {
+			if e = a.waitRPCCooldown(ctx); e != nil {
+				return "", e
+			}
+		} else {
+			if e = j.pauseRetry(ctx, n); e != nil {
+				return "", e
+			}
+			if e = a.waitRPCCooldown(ctx); e != nil {
+				return "", e
+			}
 		}
-		found, check := a.FindRemoteMediaByHash(j.hash)
+		found, check := a.findRemoteMediaByHash(ctx, j.hash, rpcVerify)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		if check != nil {
 			return "", fmt.Errorf("提交结果待确认，查重失败: %w", check)
 		}
 		if found != "" {
 			return found, nil
 		}
-		if n >= 2 || (!retry && !conflict) {
+		if n >= 2 || (!retry && !conflict && !rateLimited) {
 			return "", err
 		}
 	}

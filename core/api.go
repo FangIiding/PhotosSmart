@@ -26,6 +26,8 @@ type Api struct {
 	job               *fileJob
 	check             checkpoint
 	transferLabel     string
+	account           string
+	rpc               *rpcBudget
 	androidAPIVersion int64
 	model             string
 	make              string
@@ -83,6 +85,9 @@ func NewApi(opts ApiOptions) (*Api, error) {
 	if err != nil {
 		return nil, err
 	}
+	if api.account == "" {
+		api.account = normalizeRPCAccount(email)
+	}
 	api.saver = opts.Saver
 	api.useQuota = opts.UseQuota
 	return api, nil
@@ -100,6 +105,7 @@ func newAPIFromCredential(credentials string, proxy string) (*Api, error) {
 	}
 
 	api := &Api{
+		account:           normalizeRPCAccount(params.Get("Email")),
 		androidAPIVersion: 28,
 		model:             "Pixel XL",
 		make:              "Google",
@@ -314,10 +320,75 @@ func (a *Api) newSession(shaHashB64 string, fileSize int64) (string, error) {
 	return uploadToken, nil
 }
 
+func (a *Api) budget() *rpcBudget {
+	if a.rpc != nil {
+		return a.rpc
+	}
+	if a.account != "" {
+		return rpcBudgetFor(a.account)
+	}
+	return nil
+}
+
+func (a *Api) clockNow() time.Time {
+	if b := a.budget(); b != nil {
+		return b.clock.Now()
+	}
+	return time.Now()
+}
+
+func (a *Api) waitRPCCooldown(ctx context.Context) error {
+	if b := a.budget(); b != nil {
+		return b.waitCooldown(ctx)
+	}
+	if ctx != nil {
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (a *Api) doPhotosDataRPC(ctx context.Context, kind rpcKind, req *http.Request) (*http.Response, error) {
+	b := a.budget()
+	var dispatchedAt time.Time
+	var start time.Time
+	if b != nil {
+		var err error
+		dispatchedAt, err = b.acquire(ctx, kind)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", errRPCNotDispatched, err)
+		}
+		start = b.clock.Now()
+	}
+
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+
+	if b != nil {
+		if resp.StatusCode == http.StatusTooManyRequests {
+			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), b.clock.Now())
+			b.onRateLimit(dispatchedAt, retryAfter)
+		} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			b.onSuccess(b.clock.Now().Sub(start))
+		}
+	}
+	return resp, nil
+}
+
 // Check library for existing files with the hash
 func (a *Api) FindRemoteMediaByHash(shaHash []byte) (string, error) {
-	// Create the protobuf message
+	return a.findRemoteMediaByHash(context.Background(), shaHash, rpcCheck)
+}
 
+func (a *Api) FindRemoteMediaByHashContext(ctx context.Context, shaHash []byte) (string, error) {
+	return a.findRemoteMediaByHash(ctx, shaHash, rpcCheck)
+}
+
+func (a *Api) findRemoteMediaByHash(ctx context.Context, shaHash []byte, kind rpcKind) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// Create and initialize the protobuf message with all required nested structures
 	protoBody := generated.HashCheck{
 		Field1: &generated.HashCheckField1Type{
@@ -349,48 +420,65 @@ func (a *Api) FindRemoteMediaByHash(shaHash []byte) (string, error) {
 		"Authorization":   "Bearer " + bearerToken,
 	}
 
-	// Create the request
-	req, err := http.NewRequest(
-		"POST",
-		"https://photosdata-pa.googleapis.com/6439526531001121323/5084965799730810217",
-		bytes.NewReader(serializedData),
-	)
-	if err != nil {
-		return "", fmt.Errorf("failed to create request: %w", err)
+	const maxRateLimitRetries = 2
+	var lastErr error
+	for attempt := 0; attempt <= maxRateLimitRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+
+		// Create the request
+		req, err := http.NewRequestWithContext(
+			ctx,
+			"POST",
+			"https://photosdata-pa.googleapis.com/6439526531001121323/5084965799730810217",
+			bytes.NewReader(serializedData),
+		)
+		if err != nil {
+			return "", fmt.Errorf("failed to create request: %w", err)
+		}
+
+		// Set headers
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+
+		// Make the request through the shared per-account RPC budget
+		resp, err := a.doPhotosDataRPC(ctx, kind, req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			return "", fmt.Errorf("查重网络请求失败: %w", err)
+		}
+
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), a.clockNow())
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			lastErr = classifyHTTPStatus(resp.StatusCode, retryAfter)
+			if resp.StatusCode == http.StatusTooManyRequests && attempt < maxRateLimitRetries && a.budget() != nil {
+				continue
+			}
+			return "", lastErr
+		}
+
+		// Parse the response body
+		bodyBytes, err := ReadResponseBody(resp)
+		_ = resp.Body.Close()
+		if err != nil {
+			return "", fmt.Errorf("failed to read response body: %w", err)
+		}
+
+		var pbResp generated.RemoteMatches
+		if err := proto.Unmarshal(bodyBytes, &pbResp); err != nil {
+			return "", fmt.Errorf("failed to unmarshal protobuf: %w", err)
+		}
+
+		return pbResp.GetMediaKey(), nil
 	}
 
-	// Set headers
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-
-	// Make the request
-	resp, err := a.client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("request failed: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	// Check for errors
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := ReadResponseBody(resp)
-		return "", fmt.Errorf("request failed with status %d: %s", resp.StatusCode, string(body))
-	}
-
-	// Parse the response body
-	bodyBytes, err := ReadResponseBody(resp)
-	if err != nil {
-		return "", fmt.Errorf("failed to read response body: %w", err)
-	}
-
-	var pbResp generated.RemoteMatches
-	if err := proto.Unmarshal(bodyBytes, &pbResp); err != nil {
-		return "", fmt.Errorf("failed to unmarshal protobuf: %w", err)
-	}
-
-	mediaKey := pbResp.GetMediaKey()
-
-	return mediaKey, nil
+	return "", lastErr
 }
 
 // UploadProgressCallback is called with progress updates during file upload
@@ -630,33 +718,63 @@ func (a *Api) CommitUpload(
 }
 
 func (a *Api) CommitLivePhoto(input LivePhotoCreateRequest) (string, error) {
+	return a.CommitLivePhotoContext(context.Background(), input)
+}
+
+func (a *Api) CommitLivePhotoContext(ctx context.Context, input LivePhotoCreateRequest) (string, error) {
 	serializedData, err := BuildLivePhotoCreateMediaItemsRequest(input)
 	if err != nil {
 		return "", fmt.Errorf("build Live Photo create request: %w", err)
 	}
-	return a.commitSerialized(serializedData)
+	return a.commitSerializedContext(ctx, serializedData)
 }
 
 func (a *Api) ReconcileLivePhoto(input LivePhotoReconcileRequest) (string, error) {
+	return a.ReconcileLivePhotoContext(context.Background(), input)
+}
+
+func (a *Api) ReconcileLivePhotoContext(ctx context.Context, input LivePhotoReconcileRequest) (string, error) {
 	serializedData, err := BuildLivePhotoReconcileMediaItemsRequest(input)
 	if err != nil {
 		return "", fmt.Errorf("build Live Photo reconcile request: %w", err)
 	}
-	return a.commitSerialized(serializedData)
+	return a.commitSerializedContext(ctx, serializedData)
 }
 
 func (a *Api) commitSerialized(serializedData []byte) (string, error) {
+	return a.commitSerializedContext(context.Background(), serializedData)
+}
+
+func (a *Api) commitSerializedContext(ctx context.Context, serializedData []byte) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	retryConfig := DefaultRetryConfig()
 	if a.commitRetryConfig != nil {
 		retryConfig = *a.commitRetryConfig
 	}
 	var lastErr error
 	for attempt := 0; attempt <= retryConfig.MaxRetries; attempt++ {
-		if attempt > 0 {
-			delay := CalculateBackoff(attempt-1, retryConfig)
-			time.Sleep(delay)
+		if err := ctx.Err(); err != nil {
+			return "", err
 		}
-		mediaKey, retryable, err := a.doCommitRequest(serializedData)
+		if attempt > 0 {
+			if errors.Is(lastErr, errRateLimited) {
+				if err := a.waitRPCCooldown(ctx); err != nil {
+					return "", err
+				}
+			} else {
+				delay := CalculateBackoff(attempt-1, retryConfig)
+				t := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return "", ctx.Err()
+				case <-t.C:
+				}
+			}
+		}
+		mediaKey, retryable, err := a.doCommitRequestContext(ctx, serializedData)
 		if err == nil {
 			return mediaKey, nil
 		}
@@ -669,7 +787,11 @@ func (a *Api) commitSerialized(serializedData []byte) (string, error) {
 }
 
 func (a *Api) doCommitRequest(serializedData []byte) (mediaKey string, retryable bool, err error) {
-	bodyBytes, retryable, err := a.commitBody(context.Background(), serializedData)
+	return a.doCommitRequestContext(context.Background(), serializedData)
+}
+
+func (a *Api) doCommitRequestContext(ctx context.Context, serializedData []byte) (mediaKey string, retryable bool, err error) {
+	bodyBytes, retryable, err := a.commitBody(ctx, serializedData)
 	if err != nil {
 		return "", retryable, err
 	}
@@ -683,6 +805,9 @@ func (a *Api) doCommitRequest(serializedData []byte) (mediaKey string, retryable
 }
 
 func (a *Api) commitBody(ctx context.Context, serializedData []byte) ([]byte, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	bearerToken, err := a.BearerToken()
 	if err != nil {
 		return nil, true, fmt.Errorf("failed to get bearer token: %w", err)
@@ -710,18 +835,22 @@ func (a *Api) commitBody(ctx context.Context, serializedData []byte) ([]byte, bo
 		req.Header.Set(k, v)
 	}
 
-	resp, err := a.client.Do(req)
+	resp, err := a.doPhotosDataRPC(ctx, rpcCommit, req)
 	if err != nil {
-		return nil, true, fmt.Errorf("request failed: %w", err)
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		return nil, true, fmt.Errorf("提交网络请求失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := ReadResponseBody(resp)
+		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), a.clockNow())
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		if resp.StatusCode == http.StatusConflict {
 			return nil, false, errConflict
 		}
-		return nil, ShouldRetry(resp, nil), fmt.Errorf("request failed with status %d: %s", resp.StatusCode, string(body))
+		return nil, ShouldRetry(resp, nil), classifyHTTPStatus(resp.StatusCode, retryAfter)
 	}
 
 	bodyBytes, err := ReadResponseBody(resp)
@@ -751,6 +880,13 @@ func parseCreateMediaItemsResponse(responseBytes []byte) (string, error) {
 // CreateAlbum creates a new album with the given name and initial media items.
 // Returns the album media key for subsequent AddMediaToAlbum calls.
 func (a *Api) CreateAlbum(albumName string, mediaKeys []string) (string, error) {
+	return a.CreateAlbumContext(context.Background(), albumName, mediaKeys)
+}
+
+func (a *Api) CreateAlbumContext(ctx context.Context, albumName string, mediaKeys []string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// Build media keys structure
 	protoMediaKeys := make([]*generated.CreateAlbumField4Type, len(mediaKeys))
 	for i, key := range mediaKeys {
@@ -800,7 +936,8 @@ func (a *Api) CreateAlbum(albumName string, mediaKeys []string) (string, error) 
 	}
 
 	// Create the request
-	req, err := http.NewRequest(
+	req, err := http.NewRequestWithContext(
+		ctx,
 		"POST",
 		"https://photosdata-pa.googleapis.com/6439526531001121323/8386163679468898444",
 		bytes.NewReader(serializedData),
@@ -814,17 +951,18 @@ func (a *Api) CreateAlbum(albumName string, mediaKeys []string) (string, error) 
 		req.Header.Set(k, v)
 	}
 
-	// Make the request
-	resp, err := a.client.Do(req)
+	// Make the request through the shared per-account RPC budget
+	resp, err := a.doPhotosDataRPC(ctx, rpcAlbum, req)
 	if err != nil {
-		return "", fmt.Errorf("request failed: %w", err)
+		return "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	// Check for errors
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := ReadResponseBody(resp)
-		return "", fmt.Errorf("request failed with status %d: %s", resp.StatusCode, string(body))
+		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), a.clockNow())
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return "", classifyHTTPStatus(resp.StatusCode, retryAfter)
 	}
 
 	// Parse the response body
@@ -853,6 +991,13 @@ func (a *Api) CreateAlbum(albumName string, mediaKeys []string) (string, error) 
 
 // AddMediaToAlbum adds media items to an existing album.
 func (a *Api) AddMediaToAlbum(albumMediaKey string, mediaKeys []string) error {
+	return a.AddMediaToAlbumContext(context.Background(), albumMediaKey, mediaKeys)
+}
+
+func (a *Api) AddMediaToAlbumContext(ctx context.Context, albumMediaKey string, mediaKeys []string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// Create the protobuf message
 	protoBody := generated.AddMediaToAlbum{
 		MediaKeys:     mediaKeys,
@@ -890,7 +1035,8 @@ func (a *Api) AddMediaToAlbum(albumMediaKey string, mediaKeys []string) error {
 	}
 
 	// Create the request
-	req, err := http.NewRequest(
+	req, err := http.NewRequestWithContext(
+		ctx,
 		"POST",
 		"https://photosdata-pa.googleapis.com/6439526531001121323/484917746253879292",
 		bytes.NewReader(serializedData),
@@ -904,17 +1050,18 @@ func (a *Api) AddMediaToAlbum(albumMediaKey string, mediaKeys []string) error {
 		req.Header.Set(k, v)
 	}
 
-	// Make the request
-	resp, err := a.client.Do(req)
+	// Make the request through the shared per-account RPC budget
+	resp, err := a.doPhotosDataRPC(ctx, rpcAlbum, req)
 	if err != nil {
-		return fmt.Errorf("request failed: %w", err)
+		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	// Check for errors
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := ReadResponseBody(resp)
-		return fmt.Errorf("request failed with status %d: %s", resp.StatusCode, string(body))
+		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), a.clockNow())
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return classifyHTTPStatus(resp.StatusCode, retryAfter)
 	}
 
 	return nil

@@ -14,10 +14,10 @@ try {
     $version = (Get-Content build/windows/info.json -Raw | ConvertFrom-Json).fixed.file_version
     go run ./internal/versionres
     if ($LASTEXITCODE) { throw "Version resource generation failed" }
-    go build -buildvcs=false -trimpath -tags production -ldflags "-H windowsgui" -o bin/PhotosSmart.exe .
+    go build -buildvcs=false -trimpath -tags production -ldflags "-H windowsgui" -o bin/PhotosSmart_gemini.exe .
     if ($LASTEXITCODE) { throw "GUI build failed" }
-    $meta = (Get-Item bin/PhotosSmart.exe).VersionInfo
+    $meta = (Get-Item bin/PhotosSmart_gemini.exe).VersionInfo
     if ($meta.FileVersion -ne $version -or $meta.ProductVersion -ne $version) { throw "EXE version mismatch" }
-    Copy-Item bin/PhotosSmart.exe "bin/PhotosSmart-v$version-win-x64.exe" -Force
+    Copy-Item bin/PhotosSmart_gemini.exe "bin/PhotosSmart-v$version-win-x64_gemini.exe" -Force
 
 } finally { Pop-Location }

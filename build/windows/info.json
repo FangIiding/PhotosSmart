@@ -1,16 +1,16 @@
 {
   "fixed": {
-    "file_version": "0.12.0",
-    "product_version": "0.12.0"
+    "file_version": "0.12.1",
+    "product_version": "0.12.1"
   },
   "info": {
     "0409": {
-      "FileVersion": "0.12.0",
-      "ProductVersion": "0.12.0",
+      "FileVersion": "0.12.1",
+      "ProductVersion": "0.12.1",
       "ProductName": "PhotosSmart",
       "CompanyName": "PhotosSmart",
       "FileDescription": "PhotosSmart - Google Photos uploader",
-      "OriginalFilename": "PhotosSmart.exe",
+      "OriginalFilename": "PhotosSmart_gemini.exe",
       "LegalCopyright": "Based on gotohp, Copyright (c) 2024 xob0t (MIT)"
     }
   }

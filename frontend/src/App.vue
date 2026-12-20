@@ -24,6 +24,7 @@ import { uploadManager } from './utils/UploadManager'
 import Toaster from './components/ui/sonner/Sonner.vue'
 
 import { toast } from "vue-sonner"
+import { classifyUploadError, sanitizeErrorMessage } from "./utils/errorFormat"
 
 useColorMode().value = "dark"
 
@@ -187,6 +188,10 @@ const onDragLeave = (e: DragEvent) => {
   if (dragLeaveTimeout) {
     clearTimeout(dragLeaveTimeout)
   }
+  errorBuckets.forEach((bucket) => {
+    if (bucket.timer) clearTimeout(bucket.timer)
+  })
+  errorBuckets.clear()
   dragLeaveTimeout = setTimeout(() => {
     isDraggingFiles.value = false
     dragLeaveTimeout = null
@@ -227,33 +232,57 @@ const cancelAlbumUpload = () => {
   albumNameOrKey.value = '' // Reset on cancel too
 }
 
+const ERROR_TOAST_DURATION_MS = 3500
+const ERROR_TOAST_HARD_DISMISS_MS = 3800
+
+type ErrorBucket = {
+  count: number
+  timer: ReturnType<typeof setTimeout> | null
+}
+const errorBuckets = new Map<string, ErrorBucket>()
+
+function showAggregatedErrorToast(key: string, title: string, description: string) {
+  const toastId = `ps-err-${key}`
+  const bucket = errorBuckets.get(key) ?? { count: 0, timer: null }
+  bucket.count += 1
+  if (bucket.timer) {
+    clearTimeout(bucket.timer)
+  }
+  const heading = bucket.count > 1 ? `${title} (×${bucket.count})` : title
+  toast.error(heading, {
+    id: toastId,
+    description,
+    duration: ERROR_TOAST_DURATION_MS,
+  })
+  bucket.timer = setTimeout(() => {
+    toast.dismiss(toastId)
+    errorBuckets.delete(key)
+  }, ERROR_TOAST_HARD_DISMISS_MS)
+  errorBuckets.set(key, bucket)
+}
+
 // Handle album error event
 const albumErrorHandler = (e: Event) => {
   const event = e as CustomEvent<{ AlbumName: string; Error: string }>
   const { AlbumName, Error } = event.detail
-  // Check if it's a 404 error (album key not found)
+  const safeError = sanitizeErrorMessage(Error)
   if (!AlbumName) {
-    toast.error(Error)
+    showAggregatedErrorToast('album-general', '相册操作异常', safeError)
   } else if (Error.includes('404')) {
-    toast.error('找不到相册', {
-      description: `The album key "${AlbumName}" does not exist or is invalid.`,
-    })
+    showAggregatedErrorToast('album-404', '找不到相册', `相册 "${AlbumName}" 不存在或标识无效`)
   } else {
-    toast.error('创建相册失败', {
-      description: `Album "${AlbumName}": ${Error}`,
-    })
+    showAggregatedErrorToast('album-write', '相册写入受阻', `${AlbumName}：${safeError}`)
   }
 }
 
 const uploadErrorHandler = (e: Event) => {
   const event = e as CustomEvent<{ FileName: string; Message: string }>
   const { FileName, Message } = event.detail
-  const errorMessage = Message.replace(/^Error:\s*/, '')
-  toast.error(FileName ? `上传失败: ${FileName}` : '上传失败', {
-    description: errorMessage,
-    duration: 10000,
-    important: true,
-  })
+  const classified = classifyUploadError(Message)
+  const desc = FileName && classified.key === 'generic'
+    ? `${FileName}：${classified.summary}`
+    : classified.summary
+  showAggregatedErrorToast(classified.key, classified.title, desc)
 }
 
 onMounted(() => {
@@ -298,6 +327,10 @@ onUnmounted(() => {
   if (dragLeaveTimeout) {
     clearTimeout(dragLeaveTimeout)
   }
+  errorBuckets.forEach((bucket) => {
+    if (bucket.timer) clearTimeout(bucket.timer)
+  })
+  errorBuckets.clear()
 })
 </script>
 
@@ -508,6 +541,7 @@ onUnmounted(() => {
       position="bottom-center"
       rich-colors
       expand
+      :duration="3500"
       :visible-toasts="4"
     />
   </main>
