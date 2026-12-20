@@ -77,6 +77,8 @@ type pipeline struct {
 type fileJob struct {
 	*pipeline
 	hash, payload   []byte
+	precomputedHash []byte
+	prechecked      bool
 	id              string
 	held            chan struct{}
 	failed          bool
@@ -263,9 +265,14 @@ func (j *fileJob) commit(ctx context.Context, worker int, path string) (string, 
 }
 
 func (p *pipeline) execute(ctx context.Context, a *Api, item UploadWorkItem, o UploadOptions, id int) (r FileUploadResult) {
+	return p.executePrepared(ctx, a, preparedItem{item: item}, o, id)
+}
+
+func (p *pipeline) executePrepared(ctx context.Context, a *Api, prep preparedItem, o UploadOptions, id int) (r FileUploadResult) {
+	item := prep.item
 	path := uploadWorkPrimaryPath(item)
 	r = FileUploadResult{Path: path, Paths: uploadWorkPaths(item), IsLivePhoto: item.Kind == UploadWorkLivePhoto}
-	j := &fileJob{pipeline: p}
+	j := &fileJob{pipeline: p, precomputedHash: prep.sha1, prechecked: prep.prechecked}
 	defer func() {
 		if a != nil {
 			a.job = nil
@@ -366,6 +373,11 @@ func (m *UploadManager) runPipeline(items []UploadWorkItem, o UploadOptions, n i
 		abort()
 		return
 	}
+	precheckAPI, e := NewApi(o.Api)
+	if e != nil {
+		abort()
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stop := m.getCancelChan()
@@ -377,6 +389,7 @@ func (m *UploadManager) runPipeline(items []UploadWorkItem, o UploadOptions, n i
 		}
 	}()
 	var files, failedFiles []string
+	var resultMu sync.Mutex
 	for _, item := range items {
 		files = append(files, uploadWorkPaths(item)...)
 	}
@@ -392,14 +405,12 @@ func (m *UploadManager) runPipeline(items []UploadWorkItem, o UploadOptions, n i
 	batchCtx, stopBatch := context.WithCancel(ctx)
 	drainedBatches := make(chan struct{})
 	go func() { defer close(drainedBatches); p.batchLoop(batchCtx, <-p.commits) }()
-	albums := make(chan FileUploadResult, 50)
+	albums := make(chan FileUploadResult, 256)
 	drained := make(chan bool, 1)
 	go func() { drained <- syncAlbums(ctx, db, albumAPI, o, albums, report) }()
-	p.dispatch(ctx, items, n, func(id int, item UploadWorkItem) FileUploadResult {
-		api := <-p.transfers
-		return p.execute(ctx, api, item, o, id)
-	}, func(id int, r FileUploadResult) {
 
+	recordResult := func(id int, r FileUploadResult, emitThread bool) {
+		resultMu.Lock()
 		if r.IsError {
 			if len(r.Paths) > 0 {
 				failedFiles = append(failedFiles, r.Paths...)
@@ -407,15 +418,29 @@ func (m *UploadManager) runPipeline(items []UploadWorkItem, o UploadOptions, n i
 				failedFiles = append(failedFiles, r.Path)
 			}
 		}
-		if r.IsError && ctx.Err() == nil {
+		resultMu.Unlock()
+		if emitThread && r.IsError && ctx.Err() == nil {
 			report.ThreadStatus(ThreadStatus{WorkerID: id, Status: "error", Message: r.ErrorMessage})
 		}
 		report.FileResult(r)
-		report.ThreadStatus(ThreadStatus{WorkerID: id, Status: "idle"})
+		if emitThread {
+			report.ThreadStatus(ThreadStatus{WorkerID: id, Status: "idle"})
+		}
 		if r.MediaKey != "" && !r.IsError {
 			albums <- r
 		}
+	}
+
+	ready, precheckDone := p.startPrecheck(ctx, precheckAPI, items, o, func(r FileUploadResult) {
+		recordResult(hashBatchWorkerID, r, false)
 	})
+	p.dispatchStream(ctx, ready, n, func(id int, prep preparedItem) FileUploadResult {
+		api := <-p.transfers
+		return p.executePrepared(ctx, api, prep, o, id)
+	}, func(id int, r FileUploadResult) {
+		recordResult(id, r, true)
+	})
+	<-precheckDone
 	stopBatch()
 	<-drainedBatches
 	close(albums)
@@ -494,6 +519,114 @@ func (p *pipeline) dispatch(ctx context.Context, items []UploadWorkItem, n int, 
 			} else {
 				stages.transfers--
 			}
+		}
+		active--
+		finish(s.id, s.result)
+		s.result = FileUploadResult{}
+		idle = append(idle, s)
+	}
+}
+
+func (p *pipeline) dispatchStream(ctx context.Context, in <-chan preparedItem, n int, work func(int, preparedItem) FileUploadResult, finish func(int, FileUploadResult)) {
+	type slot struct {
+		id     int
+		result FileUploadResult
+	}
+	capacity := cap(p.commits)
+	slots := n + capacity + 8*n
+	idle := make([]slot, 0, slots)
+	for i := 0; i < slots; i++ {
+		idle = append(idle, slot{id: i})
+	}
+	done := make(chan slot, slots)
+	var stages stageCounts
+	var waiting []commitTicket
+	queued := make(map[int]bool)
+	committing := make(map[int]bool)
+	active := 0
+	inOpen := true
+	var buffered *preparedItem
+
+	canStartMore := func() bool {
+		return ctx.Err() == nil && len(idle) > 0 && stages.canStart(p.window.size(), capacity) && (p.batches == nil || stages.committing < 9*p.window.size())
+	}
+
+	for inOpen || buffered != nil || active > 0 {
+		for ctx.Err() == nil && (stages.canCommit(p.window.size(), capacity) || (p.batches != nil && stages.waiting > 0)) {
+			ticket := waiting[0]
+			waiting = waiting[1:]
+			delete(queued, ticket.worker)
+			committing[ticket.worker] = true
+			stages.waiting--
+			stages.committing++
+			close(ticket.grant)
+		}
+		for canStartMore() {
+			if buffered == nil {
+				if !inOpen {
+					break
+				}
+				select {
+				case next, ok := <-in:
+					if !ok {
+						inOpen = false
+						continue
+					}
+					buffered = &next
+				default:
+					goto waitEvent
+				}
+			}
+			prep := *buffered
+			buffered = nil
+			stages.transfers++
+			s := idle[len(idle)-1]
+			idle = idle[:len(idle)-1]
+			active++
+			go func() {
+				s.result = work(s.id, prep)
+				done <- s
+			}()
+		}
+	waitEvent:
+		if active == 0 && (!inOpen && buffered == nil || ctx.Err() != nil) {
+			break
+		}
+		var inputCh <-chan preparedItem
+		if buffered == nil && inOpen && canStartMore() {
+			inputCh = in
+		}
+		var cancelCh <-chan struct{}
+		if active == 0 {
+			cancelCh = ctx.Done()
+		}
+		var s slot
+		select {
+		case next, ok := <-inputCh:
+			if !ok {
+				inOpen = false
+			} else {
+				buffered = &next
+			}
+			continue
+		case ticket := <-p.handoff:
+			stages.transfers--
+			stages.waiting++
+			queued[ticket.worker] = true
+			waiting = append(waiting, ticket)
+			continue
+		case s = <-done:
+			if committing[s.id] {
+				delete(committing, s.id)
+				stages.committing--
+			} else if queued[s.id] {
+				delete(queued, s.id)
+				stages.waiting--
+			} else {
+				stages.transfers--
+			}
+		case <-cancelCh:
+			return
 		}
 		active--
 		finish(s.id, s.result)

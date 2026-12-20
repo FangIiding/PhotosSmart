@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -386,99 +387,11 @@ func (a *Api) FindRemoteMediaByHashContext(ctx context.Context, shaHash []byte) 
 }
 
 func (a *Api) findRemoteMediaByHash(ctx context.Context, shaHash []byte, kind rpcKind) (string, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	// Create and initialize the protobuf message with all required nested structures
-	protoBody := generated.HashCheck{
-		Field1: &generated.HashCheckField1Type{
-			Field1: &generated.HashCheckField1TypeField1Type{
-				Sha1Hash: shaHash,
-			},
-			Field2: &generated.HashCheckField1TypeField2Type{},
-		},
-	}
-
-	// Serialize the protobuf message
-	serializedData, err := proto.Marshal(&protoBody)
+	matches, err := a.findRemoteMediaByHashes(ctx, [][]byte{shaHash}, kind)
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal protobuf: %w", err)
+		return "", err
 	}
-
-	// Get the bearer token
-	bearerToken, err := a.BearerToken()
-	if err != nil {
-		return "", fmt.Errorf("failed to get bearer token: %w", err)
-	}
-
-	// Prepare headers
-	headers := map[string]string{
-		"Accept-Encoding": "gzip",
-		"Accept-Language": a.language,
-		"Content-Type":    "application/x-protobuf",
-		"User-Agent":      a.userAgent,
-		"Authorization":   "Bearer " + bearerToken,
-	}
-
-	const maxRateLimitRetries = 2
-	var lastErr error
-	for attempt := 0; attempt <= maxRateLimitRetries; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-
-		// Create the request
-		req, err := http.NewRequestWithContext(
-			ctx,
-			"POST",
-			"https://photosdata-pa.googleapis.com/6439526531001121323/5084965799730810217",
-			bytes.NewReader(serializedData),
-		)
-		if err != nil {
-			return "", fmt.Errorf("failed to create request: %w", err)
-		}
-
-		// Set headers
-		for k, v := range headers {
-			req.Header.Set(k, v)
-		}
-
-		// Make the request through the shared per-account RPC budget
-		resp, err := a.doPhotosDataRPC(ctx, kind, req)
-		if err != nil {
-			if ctx.Err() != nil {
-				return "", ctx.Err()
-			}
-			return "", fmt.Errorf("查重网络请求失败: %w", err)
-		}
-
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), a.clockNow())
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-			_ = resp.Body.Close()
-			lastErr = classifyHTTPStatus(resp.StatusCode, retryAfter)
-			if resp.StatusCode == http.StatusTooManyRequests && attempt < maxRateLimitRetries && a.budget() != nil {
-				continue
-			}
-			return "", lastErr
-		}
-
-		// Parse the response body
-		bodyBytes, err := ReadResponseBody(resp)
-		_ = resp.Body.Close()
-		if err != nil {
-			return "", fmt.Errorf("failed to read response body: %w", err)
-		}
-
-		var pbResp generated.RemoteMatches
-		if err := proto.Unmarshal(bodyBytes, &pbResp); err != nil {
-			return "", fmt.Errorf("failed to unmarshal protobuf: %w", err)
-		}
-
-		return pbResp.GetMediaKey(), nil
-	}
-
-	return "", lastErr
+	return matches[hex.EncodeToString(shaHash)], nil
 }
 
 // UploadProgressCallback is called with progress updates during file upload

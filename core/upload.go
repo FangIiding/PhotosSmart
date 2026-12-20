@@ -595,18 +595,24 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
 		}
 	}
 
-	// Stage 1: Hashing
-	reporter.ThreadStatus(ThreadStatus{
-		WorkerID: workerID,
-		Status:   "hashing",
-		FilePath: filePath,
-		FileName: fileName,
-		Message:  "Hashing...",
-	})
+	// Stage 1: Hashing (reuse precomputed SHA-1 from batch pre-checker when available)
+	var sha1_hash_bytes []byte
+	var err error
+	if api.job != nil && len(api.job.precomputedHash) > 0 {
+		sha1_hash_bytes = api.job.precomputedHash
+	} else {
+		reporter.ThreadStatus(ThreadStatus{
+			WorkerID: workerID,
+			Status:   "hashing",
+			FilePath: filePath,
+			FileName: fileName,
+			Message:  "Hashing...",
+		})
 
-	sha1_hash_bytes, err := CalculateSHA1(ctx, filePath)
-	if err != nil {
-		return "", fmt.Errorf("error calculating hash file: %w", err)
+		sha1_hash_bytes, err = CalculateSHA1(ctx, filePath)
+		if err != nil {
+			return "", fmt.Errorf("error calculating hash file: %w", err)
+		}
 	}
 
 	sha1_hash_b64 := base64.StdEncoding.EncodeToString([]byte(sha1_hash_bytes))
@@ -616,8 +622,8 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
 			return "", err
 		}
 	}
-	// Stage 2: Checking if exists in library
-	if !opts.ForceUpload {
+	// Stage 2: Checking if exists in library (skipped when already batch-checked as missing)
+	if !opts.ForceUpload && !(api.job != nil && api.job.prechecked) {
 		reporter.ThreadStatus(ThreadStatus{
 			WorkerID: workerID,
 			Status:   "checking",

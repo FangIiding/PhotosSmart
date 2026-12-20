@@ -6,8 +6,8 @@ import (
 	"app/generated"
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
-	"google.golang.org/protobuf/proto"
 	"io"
 	"net/http"
 	"path/filepath"
@@ -116,7 +116,13 @@ func Test409Recovery(t *testing.T) {
 		if strings.HasSuffix(r.URL.Path, "5084965799730810217") {
 			checks++
 			status = 200
-			body, _ = proto.Marshal(&generated.RemoteMatches{Field1: &generated.RemoteMatchesField1Type{Field2: &generated.RemoteMatchesField1TypeField2Type{Field2: &generated.RemoteMatchesField1TypeField2TypeField2Type{MediaKey: "found"}}}})
+			reqBody, _ := io.ReadAll(r.Body)
+			reqHashes := decodeRequestHashes(reqBody)
+			hits := map[string]string{}
+			for _, h := range reqHashes {
+				hits[hex.EncodeToString(h)] = "found"
+			}
+			body = encodeMockRemoteMatches(hits)
 		} else {
 			commits++
 		}
@@ -149,7 +155,7 @@ func Test409Recovery(t *testing.T) {
 			t.Fatal(result)
 		}
 	}
-	if commits != 2 || checks != 3 || p.window.size() != 2 {
+	if commits != 2 || checks != 2 || p.window.size() != 2 {
 		t.Fatal("batch failed to reconcile once", commits, checks, p.window.size())
 	}
 }

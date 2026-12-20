@@ -3,6 +3,7 @@ package core
 import (
 	"app/generated"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -138,22 +139,31 @@ func (p *pipeline) sendGroup(ctx context.Context, a *Api, group []batchEntry, at
 			return
 		}
 	}
+	hashes := make([][]byte, 0, len(group))
+	for _, v := range group {
+		hashes = append(hashes, v.job.hash)
+	}
+	matches, lookup := a.findRemoteMediaByHashes(ctx, hashes, rpcVerify)
+	if ctx.Err() != nil {
+		return
+	}
+	if lookup != nil {
+		msg := "提交结果待确认，查重失败"
+		if errors.Is(lookup, errRateLimited) {
+			msg = "提交结果待确认，查重受限 (HTTP 429)"
+		}
+		for _, v := range group {
+			v.reply <- batchReply{err: errors.New(msg)}
+		}
+		return
+	}
 	var missing []batchEntry
 	for _, v := range group {
 		if ctx.Err() != nil {
 			return
 		}
-		key, lookup := a.findRemoteMediaByHash(ctx, v.job.hash, rpcVerify)
-		if ctx.Err() != nil {
-			return
-		}
+		key := matches[hex.EncodeToString(v.job.hash)]
 		switch {
-		case lookup != nil:
-			msg := "提交结果待确认，查重失败"
-			if errors.Is(lookup, errRateLimited) {
-				msg = "提交结果待确认，查重受限 (HTTP 429)"
-			}
-			v.reply <- batchReply{err: errors.New(msg)}
 		case key != "":
 			v.reply <- batchReply{key: key}
 		case attempt < 2 && (retry || errors.Is(e, errConflict) || errors.Is(e, errRateLimited)):
