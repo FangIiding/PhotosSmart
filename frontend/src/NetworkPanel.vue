@@ -44,7 +44,7 @@ onUnmounted(()=>clearInterval(timer))
 <section class="net">
  <div v-if="err" class="text-red-400">{{err}}</div>
  <template v-if="state">
-  <div class="line"><strong>{{state.window ? "上传与提交各 "+state.window+" / "+state.settings.Threads : "系统路由 · "+state.settings.Threads}} 路</strong><span class="text-muted-foreground">{{state.lanes.filter(l=>l.Selected).length}} 个首选 IP · {{state.settings.Limit?state.settings.Limit+' MB/s':'不限速'}}</span></div>
+  <div class="line"><strong>{{state.window ?  "上传窗口 "+state.window+" / "+state.settings.Threads : "系统路由 · "+state.settings.Threads}} 路</strong><span class="text-muted-foreground">{{state.lanes.filter(l=>l.Selected).length}} 个首选 IP · {{state.settings.Limit?state.settings.Limit+' MB/s':'不限速'}}</span></div>
   <template v-if="!compact">
    <div class="modes">
     <button v-for="(n,i) in [4,8,16,32]" :key="n" :aria-pressed="state.settings.Threads===n" :disabled="busy" @click="save({Threads:n})">

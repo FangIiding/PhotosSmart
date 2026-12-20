@@ -63,7 +63,7 @@ func runGUI() {
 		core.StartupError(err)
 		return
 	}
-	title = "Google 相册 · 智能直传"
+	title = "Google 相册 · 智能直传 v" + getAppVersion()
 	os.Unsetenv("FRONTEND_DEVSERVER_URL")
 
 	configManager := &core.ConfigManager{}

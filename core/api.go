@@ -669,9 +669,23 @@ func (a *Api) commitSerialized(serializedData []byte) (string, error) {
 }
 
 func (a *Api) doCommitRequest(serializedData []byte) (mediaKey string, retryable bool, err error) {
+	bodyBytes, retryable, err := a.commitBody(context.Background(), serializedData)
+	if err != nil {
+		return "", retryable, err
+	}
+	// HTTP success may mean the media item already exists even when the minimal
+	// response schema cannot validate it. Do not retry and risk a duplicate commit.
+	mediaKey, err = parseCreateMediaItemsResponse(bodyBytes)
+	if err != nil {
+		return "", false, fmt.Errorf("failed to parse accepted response: %w", err)
+	}
+	return mediaKey, false, nil
+}
+
+func (a *Api) commitBody(ctx context.Context, serializedData []byte) ([]byte, bool, error) {
 	bearerToken, err := a.BearerToken()
 	if err != nil {
-		return "", true, fmt.Errorf("failed to get bearer token: %w", err)
+		return nil, true, fmt.Errorf("failed to get bearer token: %w", err)
 	}
 
 	headers := map[string]string{
@@ -688,9 +702,9 @@ func (a *Api) doCommitRequest(serializedData []byte) (mediaKey string, retryable
 	if endpoint == "" {
 		endpoint = photosCreateMediaItemsEndpoint
 	}
-	req, err := http.NewRequest("POST", endpoint, bytes.NewReader(serializedData))
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(serializedData))
 	if err != nil {
-		return "", false, fmt.Errorf("failed to create request: %w", err)
+		return nil, false, fmt.Errorf("failed to create request: %w", err)
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
@@ -698,30 +712,24 @@ func (a *Api) doCommitRequest(serializedData []byte) (mediaKey string, retryable
 
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return "", true, fmt.Errorf("request failed: %w", err)
+		return nil, true, fmt.Errorf("request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := ReadResponseBody(resp)
 		if resp.StatusCode == http.StatusConflict {
-			return "", false, errConflict
+			return nil, false, errConflict
 		}
-		return "", ShouldRetry(resp, nil), fmt.Errorf("request failed with status %d: %s", resp.StatusCode, string(body))
+		return nil, ShouldRetry(resp, nil), fmt.Errorf("request failed with status %d: %s", resp.StatusCode, string(body))
 	}
 
 	bodyBytes, err := ReadResponseBody(resp)
 	if err != nil {
-		return "", false, fmt.Errorf("failed to read accepted response body: %w", err)
+		return nil, false, fmt.Errorf("failed to read accepted response body: %w", err)
 	}
 
-	// HTTP success may mean the media item already exists even when the minimal
-	// response schema cannot validate it. Do not retry and risk a duplicate commit.
-	mediaKey, err = parseCreateMediaItemsResponse(bodyBytes)
-	if err != nil {
-		return "", false, fmt.Errorf("failed to parse accepted response: %w", err)
-	}
-	return mediaKey, false, nil
+	return bodyBytes, false, nil
 }
 
 // parseCreateMediaItemsResponse decodes only the verified media-key path. The

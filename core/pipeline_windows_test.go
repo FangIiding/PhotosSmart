@@ -133,6 +133,25 @@ func Test409Recovery(t *testing.T) {
 	if !errors.Is(j.restore(), errQueued) || string(j.payload) != "synthetic" {
 		t.Fatal("restore")
 	}
+	group := make([]batchEntry, 2)
+	for i := range group {
+		job := &fileJob{pipeline: p, hash: []byte{byte(i)}}
+		api := &Api{job: job}
+		_, err := api.CommitUpload(&generated.CommitToken{Field1: 1}, "sample.jpg", job.hash, 946699200)
+		if err != errQueued {
+			t.Fatal(err)
+		}
+		group[i] = batchEntry{job: job, reply: make(chan batchReply, 1)}
+	}
+	p.sendGroup(context.Background(), <-p.commits, group, 0)
+	for _, entry := range group {
+		if result := <-entry.reply; result.err != nil || result.key != "found" {
+			t.Fatal(result)
+		}
+	}
+	if commits != 2 || checks != 3 || p.window.size() != 2 {
+		t.Fatal("batch failed to reconcile once", commits, checks, p.window.size())
+	}
 }
 func TestStaggeredRetry(t *testing.T) {
 	p := &pipeline{window: flightWindow{limit: 1, ceiling: 8}}

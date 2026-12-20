@@ -64,6 +64,7 @@ type commitTicket struct {
 }
 type pipeline struct {
 	handoff   chan commitTicket
+	batches   chan batchEntry
 	retryMu   sync.Mutex
 	nextRetry time.Time
 	db        *sql.DB
@@ -188,6 +189,20 @@ func (j *fileJob) commit(ctx context.Context, worker int, path string) (string, 
 		case <-ctx.Done():
 			return "", ctx.Err()
 		case <-ticket.grant:
+		}
+	}
+	if j.batches != nil {
+		entry := batchEntry{job: j, worker: worker, path: path, reply: make(chan batchReply, 1)}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case j.batches <- entry:
+		}
+		select {
+		case answer := <-entry.reply:
+			return answer.key, answer.err
+		case <-ctx.Done():
+			return "", ctx.Err()
 		}
 	}
 	var a *Api
@@ -319,7 +334,7 @@ func (m *UploadManager) runPipeline(items []UploadWorkItem, o UploadOptions, n i
 		}
 		p.transfers <- a
 	}
-	for range cap(p.commits) {
+	for range 1 {
 		a, e := NewApi(o.Api)
 		if e != nil {
 			abort()
@@ -354,6 +369,10 @@ func (m *UploadManager) runPipeline(items []UploadWorkItem, o UploadOptions, n i
 		o.DeleteFromHost = false
 		report.Warning(PreflightWarning{Code: "scan_notice", Message: "相册任务保留本地原件以便恢复。", Paths: []string{}})
 	}
+	p.batches = make(chan batchEntry, n*9)
+	batchCtx, stopBatch := context.WithCancel(ctx)
+	drainedBatches := make(chan struct{})
+	go func() { defer close(drainedBatches); p.batchLoop(batchCtx, <-p.commits) }()
 	albums := make(chan FileUploadResult, 50)
 	drained := make(chan bool, 1)
 	go func() { drained <- syncAlbums(ctx, db, albumAPI, o, albums, report) }()
@@ -378,6 +397,8 @@ func (m *UploadManager) runPipeline(items []UploadWorkItem, o UploadOptions, n i
 			albums <- r
 		}
 	})
+	stopBatch()
+	<-drainedBatches
 	close(albums)
 	albumFailed := <-drained
 	if !albumFailed && ctx.Err() == nil {
@@ -412,7 +433,7 @@ func (p *pipeline) dispatch(ctx context.Context, items []UploadWorkItem, n int, 
 	committing := make(map[int]bool)
 	active := 0
 	for len(items) > 0 || active > 0 {
-		for ctx.Err() == nil && stages.canCommit(p.window.size(), capacity) {
+		for ctx.Err() == nil && (stages.canCommit(p.window.size(), capacity) || (p.batches != nil && stages.waiting > 0)) {
 			ticket := waiting[0]
 			waiting = waiting[1:]
 			delete(queued, ticket.worker)
@@ -421,7 +442,7 @@ func (p *pipeline) dispatch(ctx context.Context, items []UploadWorkItem, n int, 
 			stages.committing++
 			close(ticket.grant)
 		}
-		for ctx.Err() == nil && len(items) > 0 && len(idle) > 0 && stages.canStart(p.window.size(), capacity) {
+		for ctx.Err() == nil && len(items) > 0 && len(idle) > 0 && stages.canStart(p.window.size(), capacity) && (p.batches == nil || stages.committing < 9*p.window.size()) {
 			stages.transfers++
 			s := idle[len(idle)-1]
 			idle = idle[:len(idle)-1]
