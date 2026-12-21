@@ -523,7 +523,11 @@ func (p *pipeline) startPrecheckPool(
 				return
 			}
 			if err != nil {
-				p.window.feedback(false, time.Now())
+				if errors.Is(err, errRateLimited) {
+					p.window.feedbackRateLimit(time.Now())
+				} else {
+					p.window.feedback(false, time.Now())
+				}
 				currentWindow.Store(int32(p.window.size()))
 				if errors.Is(err, errRateLimited) && smart != nil {
 					smart.message("批量查重触发限流，已自动冷却")

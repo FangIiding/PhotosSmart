@@ -431,7 +431,11 @@ func (p *pipeline) sendGroup(ctx context.Context, a *Api, group []batchEntry, at
 	// Reduce the window once per failed RPC, not once per member, and never for
 	// purely per-file permanent rejections (e.g. code=3 corrupt file) or expired tokens.
 	if reduceWindow {
-		p.window.feedback(false, time.Now())
+		if errors.Is(e, errRateLimited) {
+			p.window.feedbackRateLimit(time.Now())
+		} else {
+			p.window.feedback(false, time.Now())
+		}
 		currentWindow.Store(int32(p.window.size()))
 	}
 	for _, u := range unresolved {

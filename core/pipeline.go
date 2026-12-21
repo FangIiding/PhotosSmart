@@ -19,9 +19,17 @@ import (
 var errQueued = errors.New("pending commit")
 var errConflict = errors.New("提交冲突 HTTP 409")
 
+func initialWindowSize(ceiling int) int {
+	if ceiling <= 1 {
+		return max(1, ceiling)
+	}
+	return min(ceiling, max(8, ceiling/2))
+}
+
 type flightWindow struct {
 	sync.Mutex
 	limit, ceiling, credits int
+	degraded                bool
 	after                   time.Time
 }
 
@@ -30,17 +38,41 @@ func (w *flightWindow) feedback(ok bool, now time.Time) {
 	w.Lock()
 	defer w.Unlock()
 	if !ok {
-		w.limit = max(1, w.limit/2)
+		w.limit = max(1, w.limit-1)
 		w.credits = 0
-		w.after = now.Add(5 * time.Second)
-	} else if !now.Before(w.after) && w.limit < w.ceiling {
-		w.credits++
-		if w.credits >= w.limit {
-			w.limit++
-			w.credits = 0
-			w.after = now.Add(time.Second)
-		}
+		w.degraded = true
+		w.after = now.Add(2 * time.Second)
+		return
 	}
+	if now.Before(w.after) || w.limit >= w.ceiling {
+		return
+	}
+	w.credits++
+	if !w.degraded {
+		step := 2
+		if w.limit >= w.ceiling*3/4 {
+			step = 1
+		}
+		w.limit = min(w.ceiling, w.limit+step)
+		w.credits = 0
+		w.after = now.Add(250 * time.Millisecond)
+		return
+	}
+	need := max(2, w.limit/4)
+	if w.credits >= need {
+		w.limit = min(w.ceiling, w.limit+1)
+		w.credits = 0
+		w.after = now.Add(500 * time.Millisecond)
+	}
+}
+func (w *flightWindow) feedbackRateLimit(now time.Time) {
+	w.Lock()
+	defer w.Unlock()
+	drop := max(1, w.limit/4)
+	w.limit = max(1, w.limit-drop)
+	w.credits = 0
+	w.degraded = true
+	w.after = now.Add(4 * time.Second)
 }
 func taskID(parts ...string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(parts, "\x00"))))
@@ -146,7 +178,7 @@ func (j *fileJob) fail() {
 		j.window.feedback(false, time.Now())
 		currentWindow.Store(int32(j.window.size()))
 		if smart != nil {
-			smart.message("文件失败已降速，稳定后逐步恢复")
+			smart.message("单通道波动，窗口 -1，稳定后自动恢复")
 		}
 	}
 }
@@ -395,7 +427,7 @@ func (m *UploadManager) runPipeline(items []UploadWorkItem, o UploadOptions, n i
 		return
 	}
 	defer db.Close()
-	p := &pipeline{db: db, report: report, window: flightWindow{limit: min(2, n), ceiling: n}, transfers: make(chan *Api, n), commits: make(chan *Api, n), handoff: make(chan commitTicket)}
+	p := &pipeline{db: db, report: report, window: flightWindow{limit: initialWindowSize(n), ceiling: n}, transfers: make(chan *Api, n), commits: make(chan *Api, n), handoff: make(chan commitTicket)}
 	currentWindow.Store(int32(p.window.size()))
 	defer currentWindow.Store(0)
 	for range n {

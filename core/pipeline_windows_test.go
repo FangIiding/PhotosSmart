@@ -17,31 +17,58 @@ import (
 )
 
 func TestWindowFeedback(t *testing.T) {
-	w := flightWindow{limit: 2, ceiling: 8}
+	if initialWindowSize(4) != 4 || initialWindowSize(8) != 8 || initialWindowSize(16) != 8 || initialWindowSize(32) != 16 {
+		t.Fatalf("unexpected initialWindowSize values: %d %d %d %d", initialWindowSize(4), initialWindowSize(8), initialWindowSize(16), initialWindowSize(32))
+	}
+	// Fast start: 16 -> 32 in 12 completions spaced 300ms apart.
+	w := flightWindow{limit: initialWindowSize(32), ceiling: 32}
 	now := time.Now()
-	for i := 0; i < 100; i++ {
-		w.feedback(true, now.Add(time.Duration(i)*time.Second))
+	for i := 0; i < 12; i++ {
+		w.feedback(true, now.Add(time.Duration(i)*300*time.Millisecond))
 	}
-	if w.size() != 8 {
-		t.Fatal(w.size())
+	if w.size() != 32 {
+		t.Fatalf("expected fast-start to reach 32, got %d", w.size())
 	}
-	now = now.Add(101 * time.Second)
+
+	// Single packet loss drops ONLY 1 lane (32 -> 31) and holds during 2s cooldown.
+	now = now.Add(10 * time.Second)
 	w.feedback(false, now)
-	for range 50 {
+	if w.size() != 31 {
+		t.Fatalf("expected single loss to drop by 1 (32->31), got %d", w.size())
+	}
+	for range 20 {
 		w.feedback(true, now.Add(time.Second))
 	}
-	if w.size() != 4 {
-		t.Fatal("did not hold after failure")
+	if w.size() != 31 {
+		t.Fatalf("did not hold during 2s cooldown: got %d", w.size())
 	}
-	for range 5 {
+	// After 2s cooldown, steady completions recover 31 -> 32.
+	for i := 0; i < 8; i++ {
+		w.feedback(true, now.Add(3*time.Second))
+	}
+	if w.size() != 32 {
+		t.Fatalf("did not recover 31->32 after cooldown: got %d", w.size())
+	}
+
+	// Account-wide 429 drops gently by 25% (32 -> 24), not 50%.
+	now = now.Add(10 * time.Second)
+	w.feedbackRateLimit(now)
+	if w.size() != 24 {
+		t.Fatalf("expected 429 gentle backoff 32->24, got %d", w.size())
+	}
+
+	// Repeated losses floor cleanly at 1.
+	for range 30 {
 		w.feedback(false, now)
 	}
 	if w.size() != 1 {
-		t.Fatal(w.size())
+		t.Fatalf("expected floor at 1, got %d", w.size())
 	}
-	w.feedback(true, now.Add(6*time.Second))
+	for range 2 {
+		w.feedback(true, now.Add(3*time.Second))
+	}
 	if w.size() != 2 {
-		t.Fatal("did not recover")
+		t.Fatalf("did not recover 1->2: got %d", w.size())
 	}
 }
 
@@ -132,8 +159,8 @@ func Test409Recovery(t *testing.T) {
 	p.commits <- &Api{client: &http.Client{Transport: tr}, authResponseCache: map[string]string{"Expiry": "4102444800", "Auth": "test"}}
 	j := &fileJob{pipeline: p, hash: []byte("test"), id: "test", payload: []byte("synthetic")}
 	key, e := j.commit(context.Background(), 0, "sample.jpg")
-	if e != nil || key != "found" || commits != 1 || checks != 1 || p.window.size() != 4 {
-		t.Fatal(key, e, commits, checks)
+	if e != nil || key != "found" || commits != 1 || checks != 1 || p.window.size() != 7 {
+		t.Fatal(key, e, commits, checks, p.window.size())
 	}
 	j.payload = nil
 	if !errors.Is(j.restore(), errQueued) || string(j.payload) != "synthetic" {
@@ -155,7 +182,7 @@ func Test409Recovery(t *testing.T) {
 			t.Fatal(result)
 		}
 	}
-	if commits != 2 || checks != 2 || p.window.size() != 2 {
+	if commits != 2 || checks != 2 || p.window.size() != 6 {
 		t.Fatal("batch failed to reconcile once", commits, checks, p.window.size())
 	}
 }
