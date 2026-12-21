@@ -621,6 +621,18 @@ func uploadSingleFile(ctx context.Context, api *Api, filePath string, opts Uploa
 		if err := api.job.lock(ctx, sha1_hash_bytes, opts); err != nil {
 			return "", err
 		}
+		if !opts.ForceUpload {
+			if existingKey, ok := api.job.lookupUploaded(sha1_hash_bytes); ok {
+				reporter.ThreadStatus(ThreadStatus{
+					WorkerID: workerID,
+					Status:   "completed",
+					FilePath: filePath,
+					FileName: fileName,
+					Message:  "Already in library",
+				})
+				return existingKey, nil
+			}
+		}
 	}
 	// Stage 2: Checking if exists in library (skipped when already batch-checked as missing)
 	if !opts.ForceUpload && !(api.job != nil && api.job.prechecked) {

@@ -54,6 +54,20 @@ export function classifyUploadError(raw: string): ClassifiedError {
       summary: '接口暂时波动，程序会自动重试',
     }
   }
+  if (raw.includes('Google 拒绝入库') || raw.includes('code=3')) {
+    return {
+      key: 'media-rejected',
+      title: '部分文件被 Google 拒绝入库',
+      summary: sanitized,
+    }
+  }
+  if (raw.includes('上传凭据已过期') || raw.includes('code=5')) {
+    return {
+      key: 'token-expired',
+      title: '上传凭据已过期',
+      summary: sanitized,
+    }
+  }
   if (raw.includes('查重')) {
     return {
       key: 'dedupe',

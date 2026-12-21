@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -63,22 +64,25 @@ type commitTicket struct {
 	grant  chan struct{}
 }
 type pipeline struct {
-	handoff   chan commitTicket
-	batches   chan batchEntry
-	retryMu   sync.Mutex
-	nextRetry time.Time
-	db        *sql.DB
-	window    flightWindow
-	locks     sync.Map
-	transfers chan *Api
-	commits   chan *Api
-	report    UploadReporter
+	handoff      chan commitTicket
+	batches      chan batchEntry
+	retryMu      sync.Mutex
+	nextRetry    time.Time
+	db           *sql.DB
+	window       flightWindow
+	locks        sync.Map
+	uploadedKeys sync.Map
+	transfers    chan *Api
+	commits      chan *Api
+	report       UploadReporter
 }
 type fileJob struct {
 	*pipeline
 	hash, payload   []byte
 	precomputedHash []byte
 	prechecked      bool
+	restored        bool
+	handedOff       bool
 	id              string
 	held            chan struct{}
 	failed          bool
@@ -109,6 +113,17 @@ func (j *fileJob) unlock() {
 		j.held = nil
 	}
 }
+func (j *fileJob) lookupUploaded(h []byte) (string, bool) {
+	if j == nil || j.pipeline == nil || len(h) == 0 {
+		return "", false
+	}
+	v, ok := j.uploadedKeys.Load(hex.EncodeToString(h))
+	if !ok {
+		return "", false
+	}
+	k, _ := v.(string)
+	return k, k != ""
+}
 func (j *fileJob) restore() error {
 	var data []byte
 	e := j.db.QueryRow("SELECT payload FROM pending WHERE id=?", j.id).Scan(&data)
@@ -122,6 +137,7 @@ func (j *fileJob) restore() error {
 	if e != nil {
 		return e
 	}
+	j.restored = true
 	return errQueued
 }
 func (j *fileJob) fail() {
@@ -183,7 +199,8 @@ func (j *fileJob) commit(ctx context.Context, worker int, path string) (string, 
 	if _, e = j.db.Exec("INSERT OR REPLACE INTO pending VALUES(?,?)", j.id, data); e != nil {
 		return "", e
 	}
-	if j.handoff != nil {
+	if j.handoff != nil && !j.handedOff {
+		j.handedOff = true
 		ticket := commitTicket{worker: worker, grant: make(chan struct{})}
 		select {
 		case <-ctx.Done():
@@ -296,7 +313,21 @@ func (p *pipeline) executePrepared(ctx context.Context, a *Api, prep preparedIte
 		o.DeleteFromHost = false
 	}
 	var e error
+	staleRetried := false
 	for n := 0; ; n++ {
+		if a == nil {
+			select {
+			case <-ctx.Done():
+				e = ctx.Err()
+			case a = <-p.transfers:
+				if !r.IsLivePhoto {
+					a.job = j
+				}
+			}
+			if e != nil {
+				break
+			}
+		}
 		r.MediaKey, r.Skipped, e = uploadWorkItem(ctx, a, item, o, id, p.report)
 		if errors.Is(e, errQueued) {
 			a.job = nil
@@ -304,6 +335,18 @@ func (p *pipeline) executePrepared(ctx context.Context, a *Api, prep preparedIte
 			a = nil
 			p.report.ThreadStatus(ThreadStatus{WorkerID: id, Status: "queued", FileName: filepath.Base(path), FilePath: path, Message: "等待提交"})
 			r.MediaKey, e = j.commit(ctx, id, path)
+			if e != nil && r.MediaKey == "" && ctx.Err() == nil && !staleRetried && !r.IsLivePhoto && (errors.Is(e, errUploadTokenExpired) || (j.restored && !temporaryFailure(e) && !errors.Is(e, errRateLimited))) {
+				staleRetried = true
+				if j.id != "" {
+					_, _ = p.db.Exec("DELETE FROM pending WHERE id=?", j.id)
+				}
+				j.payload = nil
+				j.restored = false
+				j.transferStarted = false
+				j.unlock()
+				p.report.ThreadStatus(ThreadStatus{WorkerID: id, Status: "uploading", FileName: filepath.Base(path), FilePath: path, Attempt: n + 2, Message: "上传凭据已过期，正在重新上传"})
+				continue
+			}
 			break
 		}
 		if e == nil || r.MediaKey != "" || r.IsLivePhoto || n >= 2 || j.transferStarted || !temporaryFailure(e) || ctx.Err() != nil {
@@ -319,6 +362,9 @@ func (p *pipeline) executePrepared(ctx context.Context, a *Api, prep preparedIte
 	if r.Skipped {
 		r.SkipCode = "remote-duplicate"
 		r.SkipReason = "云端已存在"
+	}
+	if e == nil && r.MediaKey != "" && len(j.hash) > 0 {
+		p.uploadedKeys.Store(hex.EncodeToString(j.hash), r.MediaKey)
 	}
 	if e == nil && r.MediaKey != "" && j.id != "" {
 		_, e = p.db.Exec("DELETE FROM pending WHERE id=?", j.id)
