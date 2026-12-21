@@ -2,9 +2,7 @@
 
 面向 Windows 的非官方 Google 相册批量上传客户端，基于 [xob0t/gotohp](https://github.com/xob0t/gotohp) 修改。项目与 Google 无隶属关系。
 
-[下载 v0.12.0](https://github.com/FangIiding/PhotosSmart/releases/tag/v0.12.0) · [更新记录](CHANGELOG.md) · [Gemini 交接](GEMINI.md) · [架构、实测与待办](skills/photos-smart/references/handoff.md)
-
-**已知问题**　大批量查重可能触发 HTTP 429。当前尚未统一控制每分钟请求数。遇到持续限流时先暂停，按服务端提示等待，再恢复任务。
+[发布页面](https://github.com/FangIiding/PhotosSmart/releases) · [更新记录](CHANGELOG.md) · [Gemini 交接](GEMINI.md) · [架构、实测与待办](skills/photos-smart/references/handoff.md)
 
 ## 便携版快速开始
 
@@ -26,8 +24,9 @@ Windows x64 用户只需要 PhotosSmart.exe。放到单独的可写目录，双�
 ## 功能
 
 - 拖放照片、视频和文件夹，支持按文件夹名称创建相册。
-- 默认先计算文件 SHA-1，再向所选账号的图库查重。便携版普通文件查重失败时会报告错误。
-- 普通媒体最多 50 项合并提交，相册增量写入。每个账号保留最近一个批次的恢复快照。
+- 默认 8 路并发计算 SHA-1，按 5 档自适应批量查重（单次最多 500 项）；命中的重复文件直接跳过上传并同步相册。
+- 普通媒体最多 50 项合并提交；非阻塞多相册并发写入，单批最多 500 项。每个账号保留最近一个批次的恢复快照。
+- 按账号共享 `photosdata-pa.googleapis.com` 滚动 RPC 配额（默认 400 次/分，60–480 可调），429 自动遵守 `Retry-After` 共享冷却；同类错误弹窗脱敏聚合并在 4 秒内自动消失。
 - 四档多文件并发、总上传限速、线路测速、故障隔离和自动换线。
 - 每个文件按顺序上传 16 MiB 分片，断线后查询服务端确认的位置。断点会话使用 Windows DPAPI 保护。
 
