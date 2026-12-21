@@ -11,7 +11,18 @@ type Profile = {
   Switch: boolean
   Limit: number
   RPCLimit?: number
+  NICs?: string[]
   Disabled: Record<string, boolean>
+}
+type NICInfo = {
+  name: string
+  ip: string
+  index: number
+  active: number
+  speedKB: number
+  bytes: number
+  enabled: boolean
+  online: boolean
 }
 type Lane = {
   IP: string
@@ -42,6 +53,7 @@ type Snapshot = {
   note: string
   testing: boolean
   rpc?: RPCStats
+  nics?: NICInfo[]
 }
 
 const modes = ['节能', '均衡', '极速', '极限']
@@ -61,6 +73,47 @@ const cooldownRemaining = computed(() => {
   if (!until) return 0
   return Math.max(0, until - nowSec.value)
 })
+
+const enabledNICs = computed(() => (state.value?.nics || []).filter((n) => n.enabled))
+const enabledOnlineNICs = computed(() => enabledNICs.value.filter((n) => n.online))
+
+function formatNICSpeed(kb: number): string {
+  if (!kb || kb <= 0) return '0 KB/s'
+  if (kb >= 1000) return (kb / 1000).toFixed(2) + ' MB/s'
+  return kb.toFixed(0) + ' KB/s'
+}
+
+function formatNICBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let v = bytes
+  let i = 0
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024
+    i++
+  }
+  return v.toFixed(i >= 2 ? 2 : 0) + ' ' + units[i]
+}
+
+async function refreshNICs() {
+  try {
+    const data: Snapshot = JSON.parse(await call('RefreshNICs'))
+    state.value = data
+  } catch {
+    err.value = '刷新网卡失败'
+  }
+}
+
+function toggleNIC(name: string) {
+  if (!state.value || busy.value) return
+  const cur = new Set(state.value.settings.NICs || [])
+  if (cur.has(name)) {
+    cur.delete(name)
+  } else {
+    cur.add(name)
+  }
+  void save({ NICs: Array.from(cur) })
+}
 
 async function load(init = false) {
   try {
@@ -155,7 +208,72 @@ onUnmounted(() => {
         </div>
       </div>
 
+      <div v-if="compact && enabledNICs.length > 0" class="rpc-row">
+        <div class="line">
+          <strong class="text-emerald-400">
+            {{ enabledOnlineNICs.length >= 2 ? `双流加速 · ${enabledOnlineNICs.length} 网卡叠加` : '指定网卡直连' }}
+          </strong>
+          <span class="text-muted-foreground">正文分流</span>
+        </div>
+        <div v-for="n in enabledNICs" :key="n.name" class="line text-[11px]">
+          <span>
+            <span :class="n.online ? 'text-emerald-400' : 'text-amber-400'">●</span>
+            {{ n.name }}
+            <span v-if="n.online" class="text-muted-foreground">({{ n.active }} 路)</span>
+            <span v-else class="text-amber-400">(离线)</span>
+          </span>
+          <span class="tabular-nums">
+            <b class="text-foreground">{{ formatNICSpeed(n.speedKB) }}</b>
+            <span class="text-muted-foreground"> · {{ formatNICBytes(n.bytes) }}</span>
+          </span>
+        </div>
+      </div>
+
       <template v-if="!compact">
+        <div v-if="state.nics && state.nics.length > 0" class="rpc-row">
+          <div class="line">
+            <strong>多网卡双流加速</strong>
+            <div class="flex items-center gap-2">
+              <span
+                :class="
+                  enabledOnlineNICs.length >= 2
+                    ? 'text-emerald-400 font-medium'
+                    : enabledOnlineNICs.length === 1
+                      ? 'text-sky-400'
+                      : 'text-muted-foreground'
+                "
+              >
+                {{
+                  enabledOnlineNICs.length >= 2
+                    ? `双流已开启 (${enabledOnlineNICs.length} 网卡)`
+                    : enabledOnlineNICs.length === 1
+                      ? '单网卡直连'
+                      : '系统默认路由'
+                }}
+              </span>
+              <button type="button" class="text-sky-400" @click="refreshNICs">刷新</button>
+            </div>
+          </div>
+          <label v-for="n in state.nics" :key="n.name" class="line text-[11px] py-0.5">
+            <span>
+              <input
+                type="checkbox"
+                :disabled="busy"
+                :checked="n.enabled"
+                @change="toggleNIC(n.name)"
+              >
+              {{ n.name }}
+              <span class="text-muted-foreground">{{ n.online ? n.ip : '已离线' }}</span>
+            </span>
+            <span v-if="n.bytes > 0" class="text-muted-foreground tabular-nums">
+              已传 {{ formatNICBytes(n.bytes) }}
+            </span>
+          </label>
+          <div class="text-[11px] text-muted-foreground">
+            勾选 2 张以上网卡（如有线 + iPhone 热点）即可叠加带宽，随时取消勾选停用热点
+          </div>
+        </div>
+
         <div class="modes">
           <button
             v-for="(n, i) in [4, 8, 16, 32]"

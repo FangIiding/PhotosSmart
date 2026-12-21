@@ -15,6 +15,7 @@ import (
 )
 
 type uploadIPKey struct{}
+type uploadNICKey struct{}
 
 var nextUpload atomic.Uint64
 
@@ -32,13 +33,23 @@ func uploadRoutes() []string {
 
 // A dedicated transport prevents idle connections from another route being reused.
 func routeClient(base *http.Client, ip string) (*http.Client, func()) {
-	if ip == "" {
+	return routeClientOnNIC(base, ip, NICBinding{})
+}
+
+func routeClientOnNIC(base *http.Client, ip string, nic NICBinding) (*http.Client, func()) {
+	if ip == "" && !nic.valid() {
 		return base, func() {}
 	}
 	tr := base.Transport.(*http.Transport).Clone()
 	dial := tr.DialTLSContext
 	tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return dial(context.WithValue(ctx, uploadIPKey{}, ip), network, addr)
+		if ip != "" {
+			ctx = context.WithValue(ctx, uploadIPKey{}, ip)
+		}
+		if nic.valid() {
+			ctx = context.WithValue(ctx, uploadNICKey{}, nic)
+		}
+		return dial(ctx, network, addr)
 	}
 	c := *base
 	c.Transport = tr

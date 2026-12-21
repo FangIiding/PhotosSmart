@@ -69,10 +69,14 @@ func configureDirect(t *http.Transport) error {
 		if ip, ok := ctx.Value(uploadIPKey{}).(string); ok && host == uploadHost {
 			target, sni = ip, host
 		}
+		localDialer := d
+		if nic, ok := ctx.Value(uploadNICKey{}).(NICBinding); ok && nic.valid() && host == uploadHost {
+			bindDialerToNIC(&localDialer, nic)
+		}
 		cfg := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: sni, VerifyConnection: func(cs tls.ConnectionState) error {
 			return cs.PeerCertificates[0].VerifyHostname(host)
 		}}
-		dial := tls.Dialer{NetDialer: &d, Config: cfg}
+		dial := tls.Dialer{NetDialer: &localDialer, Config: cfg}
 		ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 		defer cancel()
 		return dial.DialContext(ctx, "tcp4", net.JoinHostPort(target, port))

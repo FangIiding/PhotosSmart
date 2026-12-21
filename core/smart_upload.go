@@ -142,9 +142,9 @@ func (a *Api) rangePut(ctx context.Context, c *http.Client, tok string, size, of
 
 var stallDuration = 35 * time.Second
 
-func (a *Api) onLane(ctx context.Context, p *scheduler, l *lane, path, tok string, info os.FileInfo, query bool, attempt int, progress UploadProgressCallback) (ScottyFinalizeToken, error) {
+func (a *Api) onLane(ctx context.Context, p *scheduler, l *lane, nic NICBinding, path, tok string, info os.FileInfo, query bool, attempt int, progress UploadProgressCallback) (ScottyFinalizeToken, error) {
 	var zero ScottyFinalizeToken
-	c, cleanup := routeClient(a.client, l.IP)
+	c, cleanup := routeClientOnNIC(a.client, l.IP, nic)
 	defer cleanup()
 	size := info.Size()
 	pos := int64(0)
@@ -166,6 +166,9 @@ func (a *Api) onLane(ctx context.Context, p *scheduler, l *lane, path, tok strin
 	}
 	defer f.Close()
 	a.transferLabel = l.IP
+	if nic.valid() {
+		a.transferLabel = fmt.Sprintf("[%s] %s", nic.Name, l.IP)
+	}
 	if pos > 0 {
 		a.transferLabel += fmt.Sprintf(" · 从 %.2f MB 续传", float64(pos)/1e6)
 		p.message(a.transferLabel)
@@ -173,7 +176,7 @@ func (a *Api) onLane(ctx context.Context, p *scheduler, l *lane, path, tok strin
 	if progress != nil {
 		progress(pos, size, attempt)
 	}
-	pace := &pacedReader{p: p, lane: l, last: time.Now()}
+	pace := &pacedReader{p: p, lane: l, nic: nic, last: time.Now()}
 	for pos < size {
 		if ctx.Err() != nil {
 			return zero, ctx.Err()
@@ -219,22 +222,23 @@ func (a *Api) smartUpload(ctx context.Context, path, tok string, info os.FileInf
 	var zero ScottyFinalizeToken
 	p := smart
 	query := a.check.cached && a.check.token == tok
-	prev := ""
+	prevIP := ""
+	prevNIC := ""
 	refreshed := false
 	var last error
 	for i := 1; i <= 6; i++ {
 		if ctx.Err() != nil {
 			return zero, ctx.Err()
 		}
-		l, e := p.take(ctx, prev)
+		l, nic, e := p.takeOnNIC(ctx, prevIP, prevNIC)
 		if e != nil {
 			return zero, e
 		}
-		final, e := a.onLane(ctx, p, l, path, tok, info, query, i, cb)
+		final, e := a.onLane(ctx, p, l, nic, path, tok, info, query, i, cb)
 		var status transferError
 		errors.As(e, &status)
 		bad := e != nil && ctx.Err() == nil && (status.status >= 500 || e.Error() == "线路无进度超时" || e.Error() == "上传连接中断" || e.Error() == "读取上传结果失败")
-		p.release(l, bad)
+		p.releaseOnNIC(l, nic, bad)
 		if e == nil {
 			if a.check.path != "" {
 				os.Remove(a.check.path)
@@ -275,7 +279,8 @@ func (a *Api) smartUpload(ctx context.Context, path, tok string, info os.FileInf
 		}
 		query = true
 		if bad {
-			prev = l.IP
+			prevIP = l.IP
+			prevNIC = nic.Name
 		}
 		if i < 6 {
 			if a.job != nil {

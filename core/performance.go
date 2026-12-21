@@ -33,6 +33,7 @@ type profile struct {
 	Auto, Switch bool
 	Limit        float64
 	RPCLimit     int
+	NICs         []string
 	Disabled     map[string]bool
 }
 type lane struct {
@@ -44,20 +45,43 @@ type lane struct {
 	Reason                 string
 	measured               time.Time
 }
+type nicStat struct {
+	binding    NICBinding
+	active     int
+	bytesTotal int64
+	winBytes   int64
+	winStart   time.Time
+	speedKB    float64
+	lastActive time.Time
+	pairActive map[string]int
+	pairUntil  map[string]int64
+	pairFail   map[string]int
+}
+
 type scheduler struct {
 	sync.Mutex
-	cfg     profile
-	lanes   []*lane
-	dir     string
-	next    time.Time
-	testing bool
-	note    string
+	cfg          profile
+	lanes        []*lane
+	dir          string
+	next         time.Time
+	testing      bool
+	note         string
+	discoverFn   func() []NICBinding
+	discovered   []NICBinding
+	lastDiscover time.Time
+	nicStats     map[string]*nicStat
+	nicCursor    uint64
 }
 
 var smart *scheduler
 
 func newScheduler(dir string) *scheduler {
-	p := &scheduler{dir: dir, cfg: profile{Threads: 16, Auto: true, Switch: true, Limit: 0, RPCLimit: defaultRPCLimit, Disabled: map[string]bool{"66.102.1.81": true, "66.102.1.84": true}}}
+	p := &scheduler{
+		dir:        dir,
+		cfg:        profile{Threads: 16, Auto: true, Switch: true, Limit: 0, RPCLimit: defaultRPCLimit, Disabled: map[string]bool{"66.102.1.81": true, "66.102.1.84": true}},
+		discoverFn: discoverIPv4NICs,
+		nicStats:   map[string]*nicStat{},
+	}
 	for _, ip := range poolIPs {
 		p.lanes = append(p.lanes, &lane{IP: ip})
 	}
@@ -73,6 +97,130 @@ func newScheduler(dir string) *scheduler {
 	}
 	setGlobalRPCLimit(p.cfg.RPCLimit)
 	return p
+}
+
+func (p *scheduler) ensureNICStatLocked(b NICBinding) *nicStat {
+	if p.nicStats == nil {
+		p.nicStats = map[string]*nicStat{}
+	}
+	ns, ok := p.nicStats[b.Name]
+	if !ok {
+		ns = &nicStat{
+			binding:    b,
+			winStart:   time.Now(),
+			pairActive: map[string]int{},
+			pairUntil:  map[string]int64{},
+			pairFail:   map[string]int{},
+		}
+		p.nicStats[b.Name] = ns
+	} else {
+		ns.binding = b
+	}
+	return ns
+}
+
+func (p *scheduler) refreshNICsLocked(force bool) {
+	if p.discoverFn == nil {
+		p.discoverFn = discoverIPv4NICs
+	}
+	if !force && !p.lastDiscover.IsZero() && time.Since(p.lastDiscover) < 3*time.Second {
+		return
+	}
+	p.discovered = p.discoverFn()
+	p.lastDiscover = time.Now()
+	for _, b := range p.discovered {
+		p.ensureNICStatLocked(b)
+	}
+}
+
+func (p *scheduler) selectedOnlineNICsLocked() []*nicStat {
+	if len(p.cfg.NICs) == 0 {
+		return nil
+	}
+	p.refreshNICsLocked(false)
+	online := make(map[string]NICBinding, len(p.discovered))
+	for _, b := range p.discovered {
+		online[b.Name] = b
+	}
+	var out []*nicStat
+	seen := map[string]bool{}
+	for _, name := range p.cfg.NICs {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		if b, ok := online[name]; ok {
+			out = append(out, p.ensureNICStatLocked(b))
+		}
+	}
+	return out
+}
+
+func (p *scheduler) nicSnapshotLocked() []NICInfo {
+	p.refreshNICsLocked(false)
+	enabled := map[string]bool{}
+	for _, name := range p.cfg.NICs {
+		enabled[name] = true
+	}
+	now := time.Now()
+	onlineMap := map[string]NICBinding{}
+	out := make([]NICInfo, 0, len(p.discovered)+len(p.cfg.NICs))
+	for _, b := range p.discovered {
+		onlineMap[b.Name] = b
+		ns := p.ensureNICStatLocked(b)
+		speed := ns.speedKB
+		if ns.active == 0 && now.Sub(ns.lastActive) > 3*time.Second {
+			speed = 0
+		}
+		out = append(out, NICInfo{
+			Name:    b.Name,
+			IP:      b.IP.String(),
+			Index:   b.Index,
+			Active:  ns.active,
+			SpeedKB: speed,
+			Bytes:   ns.bytesTotal,
+			Enabled: enabled[b.Name],
+			Online:  true,
+		})
+	}
+	// Also list any saved-but-currently-offline NIC so the user can see or uncheck it.
+	for _, name := range p.cfg.NICs {
+		if _, ok := onlineMap[name]; ok {
+			continue
+		}
+		var totalBytes int64
+		if ns, ok := p.nicStats[name]; ok {
+			totalBytes = ns.bytesTotal
+		}
+		out = append(out, NICInfo{
+			Name:    name,
+			Bytes:   totalBytes,
+			Enabled: true,
+			Online:  false,
+		})
+	}
+	return out
+}
+
+func (p *scheduler) recordNICBytes(nic NICBinding, n int) {
+	if !nic.valid() || n <= 0 {
+		return
+	}
+	p.Lock()
+	ns := p.ensureNICStatLocked(nic)
+	now := time.Now()
+	ns.bytesTotal += int64(n)
+	ns.winBytes += int64(n)
+	ns.lastActive = now
+	if ns.winStart.IsZero() {
+		ns.winStart = now
+	}
+	if d := now.Sub(ns.winStart); d >= 1500*time.Millisecond {
+		ns.speedKB = float64(ns.winBytes) / 1000.0 / d.Seconds()
+		ns.winBytes = 0
+		ns.winStart = now
+	}
+	p.Unlock()
 }
 func StartPerformance() error {
 	if portableDir == "" {
@@ -129,10 +277,17 @@ func (p *scheduler) state() string {
 		l.Selected = true
 	}
 	rpc := rpcStatsFor(currentConfig().Account.Selected)
-	b, _ := json.Marshal(map[string]any{"settings": p.cfg, "lanes": p.lanes, "testing": p.testing, "note": p.note, "window": currentWindow.Load(), "rpc": rpc})
+	nics := p.nicSnapshotLocked()
+	b, _ := json.Marshal(map[string]any{"settings": p.cfg, "lanes": p.lanes, "testing": p.testing, "note": p.note, "window": currentWindow.Load(), "rpc": rpc, "nics": nics})
 	return string(b)
 }
 func (g *ConfigManager) NetworkState() string { return smart.state() }
+func (g *ConfigManager) RefreshNICs() string {
+	smart.Lock()
+	smart.refreshNICsLocked(true)
+	smart.Unlock()
+	return smart.state()
+}
 func (g *ConfigManager) SaveNetwork(s string) error {
 	var c profile
 	if json.Unmarshal([]byte(s), &c) != nil || !validProfile(c) {
@@ -157,31 +312,87 @@ func (g *ConfigManager) SaveNetwork(s string) error {
 	return nil
 }
 func (p *scheduler) take(ctx context.Context, avoid string) (*lane, error) {
+	l, _, err := p.takeOnNIC(ctx, avoid, "")
+	return l, err
+}
+
+func (p *scheduler) takeOnNIC(ctx context.Context, avoidIP, avoidNIC string) (*lane, NICBinding, error) {
 	for {
 		p.Lock()
 		a := p.ranked()
 		if len(a) == 0 {
 			p.Unlock()
-			return nil, errors.New("当前没有可用线路，请复测或启用备用 IP")
+			return nil, NICBinding{}, errors.New("当前没有可用线路，请复测或启用备用 IP")
 		}
-		var best *lane
-		for _, l := range a[:min(len(a), p.cfg.Threads/2)] {
-			if l.Active >= 2 || l.IP == avoid && len(a) > 1 {
-				continue
+		nics := p.selectedOnlineNICsLocked()
+		if len(nics) == 0 {
+			var best *lane
+			for _, l := range a[:min(len(a), p.cfg.Threads/2)] {
+				if l.Active >= 2 || l.IP == avoidIP && len(a) > 1 {
+					continue
+				}
+				if best == nil || l.Active < best.Active || l.Active == best.Active && p.cfg.Auto && l.KB > best.KB {
+					best = l
+				}
 			}
-			if best == nil || l.Active < best.Active || l.Active == best.Active && p.cfg.Auto && l.KB > best.KB {
-				best = l
+			if best != nil {
+				best.Active++
+				p.Unlock()
+				return best, NICBinding{}, nil
 			}
-		}
-		if best != nil {
-			best.Active++
-			p.Unlock()
-			return best, nil
+		} else {
+			nowUnix := time.Now().Unix()
+			// Order NICs so we prefer an alternate NIC on retry and balance active count across NICs.
+			ordered := make([]*nicStat, len(nics))
+			copy(ordered, nics)
+			cursor := p.nicCursor
+			sort.SliceStable(ordered, func(i, j int) bool {
+				ni, nj := ordered[i], ordered[j]
+				if avoidNIC != "" && len(ordered) > 1 {
+					ai := ni.binding.Name == avoidNIC
+					aj := nj.binding.Name == avoidNIC
+					if ai != aj {
+						return !ai
+					}
+				}
+				if ni.active != nj.active {
+					return ni.active < nj.active
+				}
+				return ((uint64(i) + cursor) % uint64(len(ordered))) < ((uint64(j) + cursor) % uint64(len(ordered)))
+			})
+
+			topN := min(len(a), max(1, p.cfg.Threads/2))
+			for _, ns := range ordered {
+				var best *lane
+				bestActive := 0
+				for _, l := range a[:topN] {
+					if ns.pairUntil[l.IP] > nowUnix {
+						continue
+					}
+					pa := ns.pairActive[l.IP]
+					if pa >= 2 || (l.IP == avoidIP && ns.binding.Name == avoidNIC && len(a) > 1) {
+						continue
+					}
+					if best == nil || pa < bestActive || (pa == bestActive && p.cfg.Auto && l.KB > best.KB) {
+						best = l
+						bestActive = pa
+					}
+				}
+				if best != nil {
+					best.Active++
+					ns.active++
+					ns.pairActive[best.IP]++
+					p.nicCursor++
+					b := ns.binding
+					p.Unlock()
+					return best, b, nil
+				}
+			}
 		}
 		p.Unlock()
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, NICBinding{}, ctx.Err()
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
@@ -195,9 +406,32 @@ func (p *scheduler) quarantine(l *lane, reason string) {
 	p.note = l.IP + " · " + reason + "，已隔离"
 }
 func (p *scheduler) release(l *lane, bad bool) {
+	p.releaseOnNIC(l, NICBinding{}, bad)
+}
+
+func (p *scheduler) releaseOnNIC(l *lane, nic NICBinding, bad bool) {
 	p.Lock()
 	defer p.Unlock()
-	l.Active--
+	if l.Active > 0 {
+		l.Active--
+	}
+	if nic.valid() {
+		ns := p.ensureNICStatLocked(nic)
+		if ns.active > 0 {
+			ns.active--
+		}
+		if ns.pairActive[l.IP] > 0 {
+			ns.pairActive[l.IP]--
+		}
+		if bad && p.cfg.Switch {
+			ns.pairFail[l.IP]++
+			ns.pairUntil[l.IP] = time.Now().Add(time.Minute * time.Duration(2<<min(ns.pairFail[l.IP]-1, 4))).Unix()
+			p.note = fmt.Sprintf("[%s] %s · 连接中断，已切线隔离", nic.Name, l.IP)
+		} else if !bad {
+			ns.pairFail[l.IP] = 0
+		}
+		return
+	}
 	if bad && l.Until == 0 && p.cfg.Switch {
 		p.quarantine(l, "连接中断")
 	}
@@ -320,6 +554,7 @@ type pacedReader struct {
 	ctx   context.Context
 	p     *scheduler
 	lane  *lane
+	nic   NICBinding
 	last  time.Time
 	count int
 }
@@ -349,6 +584,9 @@ func (r *pacedReader) Read(buf []byte) (int, error) {
 		}
 	}
 	n, e := r.Reader.Read(buf)
+	if n > 0 && r.nic.valid() {
+		r.p.recordNICBytes(r.nic, n)
+	}
 	r.count += n
 	if d := time.Since(r.last); d >= 10*time.Second {
 		if rate == 0 {
