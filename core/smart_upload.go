@@ -141,28 +141,31 @@ func (a *Api) rangePut(ctx context.Context, c *http.Client, tok string, size, of
 }
 
 var stallDuration = 35 * time.Second
+var errSlowChunkSwitch = errors.New("单分片相对总带宽偏慢，换线续传")
 
-func (a *Api) onLane(ctx context.Context, p *scheduler, l *lane, nic NICBinding, path, tok string, info os.FileInfo, query bool, attempt int, progress UploadProgressCallback) (ScottyFinalizeToken, error) {
+const maxSlowSwitchesPerFile = 3
+
+func (a *Api) onLane(ctx context.Context, p *scheduler, l *lane, nic NICBinding, path, tok string, info os.FileInfo, startPos int64, query bool, allowSlowSwitch bool, attempt int, progress UploadProgressCallback) (int64, ScottyFinalizeToken, error) {
 	var zero ScottyFinalizeToken
 	c, cleanup := routeClientOnNIC(a.client, l.IP, nic)
 	defer cleanup()
 	size := info.Size()
-	pos := int64(0)
+	pos := startPos
 	if query {
 		q, stop := context.WithTimeout(ctx, 25*time.Second)
 		offset, final, e := a.rangePut(q, c, tok, size, 0, 0, nil)
 		stop()
 		if e != nil {
-			return zero, e
+			return pos, zero, e
 		}
 		if offset == size {
-			return final, nil
+			return size, final, nil
 		}
 		pos = offset
 	}
 	f, e := os.Open(path)
 	if e != nil {
-		return zero, e
+		return pos, zero, e
 	}
 	defer f.Close()
 	a.transferLabel = l.IP
@@ -179,11 +182,11 @@ func (a *Api) onLane(ctx context.Context, p *scheduler, l *lane, nic NICBinding,
 	pace := &pacedReader{p: p, lane: l, nic: nic, last: time.Now()}
 	for pos < size {
 		if ctx.Err() != nil {
-			return zero, ctx.Err()
+			return pos, zero, ctx.Err()
 		}
 		cur, e := f.Stat()
 		if e != nil || cur.Size() != size || !cur.ModTime().Equal(info.ModTime()) {
-			return zero, errors.New("上传期间文件发生变化")
+			return pos, zero, errors.New("上传期间文件发生变化")
 		}
 		n := min(size-pos, int64(16<<20))
 		part, cancel := context.WithCancel(ctx)
@@ -195,38 +198,52 @@ func (a *Api) onLane(ctx context.Context, p *scheduler, l *lane, nic NICBinding,
 		if progress != nil {
 			body = NewProgressReader(body, n, func(sent, _ int64) { progress(base+sent, size, attempt) })
 		}
+		chunkStart := time.Now()
 		next, final, e := a.rangePut(part, c, tok, size, pos, n, body)
 		stalled := part.Err() != nil && ctx.Err() == nil
 		timer.Stop()
 		cancel()
 		if stalled {
-			return zero, errors.New("线路无进度超时")
+			return pos, zero, errors.New("线路无进度超时")
 		}
 		if e != nil {
-			return zero, e
+			return pos, zero, e
 		}
 		if next <= pos || next > pos+n {
-			return zero, errors.New("服务器确认的分片范围异常")
+			return pos, zero, errors.New("服务器确认的分片范围异常")
 		}
 		pos = next
 		if progress != nil {
 			progress(pos, size, attempt)
 		}
 		if pos == size {
-			return final, nil
+			return size, final, nil
+		}
+		// Evaluate bandwidth-aware slow-lane switch at clean 16 MiB chunk boundaries.
+		if allowSlowSwitch && n >= int64(16<<20) {
+			if dur := time.Since(chunkStart).Seconds(); dur > 1.0 {
+				chunkKB := float64(n) / 1000.0 / dur
+				if p.shouldSwitchSlowChunk(l, nic, chunkKB) {
+					p.message(fmt.Sprintf("%s 单分片 %.0f KB/s 相对偏慢，下一分片换线续传", l.IP, chunkKB))
+					return pos, zero, errSlowChunkSwitch
+				}
+			}
 		}
 	}
-	return zero, errors.New("文件为空")
+	return pos, zero, errors.New("文件为空")
 }
 func (a *Api) smartUpload(ctx context.Context, path, tok string, info os.FileInfo, cb UploadProgressCallback) (ScottyFinalizeToken, error) {
 	var zero ScottyFinalizeToken
 	p := smart
 	query := a.check.cached && a.check.token == tok
+	resumePos := int64(0)
 	prevIP := ""
 	prevNIC := ""
 	refreshed := false
+	slowSwitches := 0
+	errorAttempts := 0
 	var last error
-	for i := 1; i <= 6; i++ {
+	for errorAttempts < 6 {
 		if ctx.Err() != nil {
 			return zero, ctx.Err()
 		}
@@ -234,7 +251,17 @@ func (a *Api) smartUpload(ctx context.Context, path, tok string, info os.FileInf
 		if e != nil {
 			return zero, e
 		}
-		final, e := a.onLane(ctx, p, l, nic, path, tok, info, query, i, cb)
+		nextPos, final, e := a.onLane(ctx, p, l, nic, path, tok, info, resumePos, query, slowSwitches < maxSlowSwitchesPerFile, errorAttempts+1, cb)
+		if errors.Is(e, errSlowChunkSwitch) {
+			p.releaseOnNIC(l, nic, false)
+			slowSwitches++
+			resumePos = nextPos
+			query = false
+			prevIP = l.IP
+			prevNIC = "" // Allow switching to another IP on the same fast NIC or another NIC
+			continue
+		}
+		errorAttempts++
 		var status transferError
 		errors.As(e, &status)
 		bad := e != nil && ctx.Err() == nil && (status.status >= 500 || e.Error() == "线路无进度超时" || e.Error() == "上传连接中断" || e.Error() == "读取上传结果失败")
@@ -262,6 +289,7 @@ func (a *Api) smartUpload(ctx context.Context, path, tok string, info os.FileInf
 			} else {
 				p.message("会话已过期，已从头开始")
 			}
+			resumePos = 0
 			query = false
 			continue
 		}
@@ -282,9 +310,9 @@ func (a *Api) smartUpload(ctx context.Context, path, tok string, info os.FileInf
 			prevIP = l.IP
 			prevNIC = nic.Name
 		}
-		if i < 6 {
+		if errorAttempts < 6 {
 			if a.job != nil {
-				if e := a.job.pauseRetry(ctx, min(i-1, 4)); e != nil {
+				if e := a.job.pauseRetry(ctx, min(errorAttempts-1, 4)); e != nil {
 					return zero, e
 				}
 				continue
@@ -292,7 +320,7 @@ func (a *Api) smartUpload(ctx context.Context, path, tok string, info os.FileInf
 			select {
 			case <-ctx.Done():
 				return zero, ctx.Err()
-			case <-time.After(time.Second << min(i-1, 4)):
+			case <-time.After(time.Second << min(errorAttempts-1, 4)):
 			}
 		}
 	}

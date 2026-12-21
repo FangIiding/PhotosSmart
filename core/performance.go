@@ -22,10 +22,11 @@ var poolIPs = []string{
 	"142.251.46.91", "142.250.198.59", "34.3.0.27", "142.251.45.155",
 	"142.250.198.187", "142.250.199.251", "142.250.197.59", "142.250.198.219",
 	"104.154.124.27", "142.250.197.251", "34.144.171.27", "34.153.2.27",
-	"47.102.115.14", "142.250.199.91", "142.251.33.219", "142.250.71.187",
+	"142.250.199.91", "142.251.33.219", "142.250.71.187",
 	"142.250.198.155", "142.250.197.155", "142.250.199.219", "142.250.73.91",
 	"142.251.34.219", "142.250.69.187", "34.153.3.27", "172.217.192.195",
-	"142.250.197.91", "104.154.125.27", "66.102.1.117", "66.102.1.81", "66.102.1.84",
+	"142.250.197.91", "104.154.125.27", "66.102.1.117",
+	"47.102.115.14", "66.102.1.81", "66.102.1.84",
 }
 
 type profile struct {
@@ -46,16 +47,17 @@ type lane struct {
 	measured               time.Time
 }
 type nicStat struct {
-	binding    NICBinding
-	active     int
-	bytesTotal int64
-	winBytes   int64
-	winStart   time.Time
-	speedKB    float64
-	lastActive time.Time
-	pairActive map[string]int
-	pairUntil  map[string]int64
-	pairFail   map[string]int
+	binding     NICBinding
+	active      int
+	bytesTotal  int64
+	winBytes    int64
+	winStart    time.Time
+	speedKB     float64
+	peakTotalKB float64
+	lastActive  time.Time
+	pairActive  map[string]int
+	pairUntil   map[string]int64
+	pairFail    map[string]int
 }
 
 type scheduler struct {
@@ -70,6 +72,7 @@ type scheduler struct {
 	discovered   []NICBinding
 	lastDiscover time.Time
 	nicStats     map[string]*nicStat
+	sysStat      nicStat
 	nicCursor    uint64
 }
 
@@ -78,9 +81,10 @@ var smart *scheduler
 func newScheduler(dir string) *scheduler {
 	p := &scheduler{
 		dir:        dir,
-		cfg:        profile{Threads: 16, Auto: true, Switch: true, Limit: 0, RPCLimit: defaultRPCLimit, Disabled: map[string]bool{"66.102.1.81": true, "66.102.1.84": true}},
+		cfg:        profile{Threads: 16, Auto: true, Switch: true, Limit: 0, RPCLimit: defaultRPCLimit, Disabled: map[string]bool{"47.102.115.14": true, "66.102.1.81": true, "66.102.1.84": true}},
 		discoverFn: discoverIPv4NICs,
 		nicStats:   map[string]*nicStat{},
+		sysStat:    nicStat{winStart: time.Now()},
 	}
 	for _, ip := range poolIPs {
 		p.lanes = append(p.lanes, &lane{IP: ip})
@@ -203,11 +207,16 @@ func (p *scheduler) nicSnapshotLocked() []NICInfo {
 }
 
 func (p *scheduler) recordNICBytes(nic NICBinding, n int) {
-	if !nic.valid() || n <= 0 {
+	if n <= 0 {
 		return
 	}
 	p.Lock()
-	ns := p.ensureNICStatLocked(nic)
+	var ns *nicStat
+	if nic.valid() {
+		ns = p.ensureNICStatLocked(nic)
+	} else {
+		ns = &p.sysStat
+	}
 	now := time.Now()
 	ns.bytesTotal += int64(n)
 	ns.winBytes += int64(n)
@@ -216,11 +225,69 @@ func (p *scheduler) recordNICBytes(nic NICBinding, n int) {
 		ns.winStart = now
 	}
 	if d := now.Sub(ns.winStart); d >= 1500*time.Millisecond {
-		ns.speedKB = float64(ns.winBytes) / 1000.0 / d.Seconds()
+		speed := float64(ns.winBytes) / 1000.0 / d.Seconds()
+		ns.speedKB = speed
+		if speed > ns.peakTotalKB {
+			ns.peakTotalKB = speed
+		}
 		ns.winBytes = 0
 		ns.winStart = now
 	}
 	p.Unlock()
+}
+
+// shouldSwitchSlowChunk decides after completing a full 16 MiB chunk whether the
+// current lane is abnormally slow relative to observed total bandwidth and active
+// concurrency on the same NIC/route. Disabled when a global rate limit is set.
+func (p *scheduler) shouldSwitchSlowChunk(l *lane, nic NICBinding, chunkKB float64) bool {
+	p.Lock()
+	defer p.Unlock()
+	if !p.cfg.Switch || p.cfg.Limit > 0 || chunkKB <= 0 {
+		return false
+	}
+	var active int
+	var totalKB, peakKB float64
+	if nic.valid() {
+		ns := p.ensureNICStatLocked(nic)
+		active = max(1, ns.active)
+		totalKB = ns.speedKB
+		peakKB = ns.peakTotalKB
+	} else {
+		for _, x := range p.lanes {
+			active += x.Active
+		}
+		active = max(1, active)
+		totalKB = p.sysStat.speedKB
+		peakKB = p.sysStat.peakTotalKB
+	}
+	if totalKB < chunkKB {
+		totalKB = chunkKB
+	}
+	if peakKB < totalKB {
+		peakKB = totalKB
+	}
+
+	if active >= 3 {
+		// Multi-file concurrency: judge against per-connection share of live total throughput.
+		avgKB := totalKB / float64(active)
+		if avgKB > 0 && chunkKB < avgKB*0.4 {
+			l.Slow++
+			return true
+		}
+		return false
+	}
+
+	// Low concurrency (1-2 tail files): switch only if this NIC/route previously proved
+	// higher total capacity, is currently underutilized, and this chunk is far below share.
+	if peakKB <= 0 {
+		return false
+	}
+	expectedFloor := min(peakKB/float64(active)*0.25, 1000.0)
+	if totalKB < peakKB*0.6 && chunkKB < expectedFloor {
+		l.Slow++
+		return true
+	}
+	return false
 }
 func StartPerformance() error {
 	if portableDir == "" {
@@ -584,7 +651,7 @@ func (r *pacedReader) Read(buf []byte) (int, error) {
 		}
 	}
 	n, e := r.Reader.Read(buf)
-	if n > 0 && r.nic.valid() {
+	if n > 0 {
 		r.p.recordNICBytes(r.nic, n)
 	}
 	r.count += n

@@ -147,3 +147,54 @@ func TestVirtualNICFiltering(t *testing.T) {
 		}
 	}
 }
+
+func TestBandwidthAwareSlowChunkSwitch(t *testing.T) {
+	p := newScheduler("")
+	if !p.cfg.Disabled["47.102.115.14"] {
+		t.Fatal("expected 47.102.115.14 to be default-disabled in bulk upload body pool")
+	}
+
+	// Case 1: 32-way concurrency saturating 60 Mbps (7500 KB/s total -> 234 KB/s avg/conn)
+	// Normal 230 KB/s connection MUST NOT switch; broken 50 KB/s connection MUST switch.
+	for i := 0; i < 16; i++ {
+		p.lanes[i].Active = 2
+	}
+	p.sysStat.speedKB = 7500
+	p.sysStat.peakTotalKB = 7500
+	if p.shouldSwitchSlowChunk(p.lanes[0], NICBinding{}, 230) {
+		t.Fatal("must NOT switch a normal 230 KB/s lane during saturated 32-way concurrency")
+	}
+	if !p.shouldSwitchSlowChunk(p.lanes[0], NICBinding{}, 50) {
+		t.Fatal("expected broken 50 KB/s lane (< 0.4 * 234 KB/s) to switch during 32-way concurrency")
+	}
+
+	// Case 2: Tail single big file (1 active) when NIC previously hit 6500 KB/s peak
+	for i := range p.lanes {
+		p.lanes[i].Active = 0
+	}
+	p.lanes[0].Active = 1
+	p.sysStat.speedKB = 200
+	p.sysStat.peakTotalKB = 6500
+	if !p.shouldSwitchSlowChunk(p.lanes[0], NICBinding{}, 200) {
+		t.Fatal("expected tail file stuck at 200 KB/s (vs 6500 KB/s peak) to switch")
+	}
+	p.sysStat.speedKB = 2200
+	if p.shouldSwitchSlowChunk(p.lanes[0], NICBinding{}, 2200) {
+		t.Fatal("must NOT switch a fast 2200 KB/s single-file lane")
+	}
+
+	// Case 3: Slow 10 Mbps ISP (peak 1200 KB/s, single file running at 800 KB/s -> >= 60% of peak)
+	p.sysStat.speedKB = 800
+	p.sysStat.peakTotalKB = 1200
+	if p.shouldSwitchSlowChunk(p.lanes[0], NICBinding{}, 800) {
+		t.Fatal("must NOT switch when single file already uses >= 60% of slow ISP peak")
+	}
+
+	// Case 4: User enabled global bandwidth limit -> slow-switch disabled
+	p.sysStat.speedKB = 200
+	p.sysStat.peakTotalKB = 6500
+	p.cfg.Limit = 1.0
+	if p.shouldSwitchSlowChunk(p.lanes[0], NICBinding{}, 200) {
+		t.Fatal("must NOT trigger slow-chunk switch when global Limit > 0")
+	}
+}
