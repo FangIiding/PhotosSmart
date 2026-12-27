@@ -1,67 +1,103 @@
-# PhotosSmart v0.12.0 交接记录
+# PhotosSmart v1.1.3 (Gemini) 交接记录与上下文记忆
 
-适用于 Gemini、Codex 及其他维护者。独立安装技能时，从 https://github.com/FangIiding/PhotosSmart 获取源码。应用标签 v0.12.0 对应 067894f，主分支还包含发布后的技能配置和交接文档。
+适用于 Gemini、Codex 及其他维护者。独立安装技能时，从 https://github.com/FangIiding/PhotosSmart 获取源码。当前开发分支为 `gemini/v1.1.0-dual-nic`（基于 `v1.0.0-gemini` / `a39f5e5` 演进；主分支 `main` 停在 `ccf9276` / `v0.12.0`）。开发产物 EXE 保持 `_gemini` 后缀命名。
 
-## 已交付的功能
+## 1. 里程碑演进历史
 
-| 提交 | 可复用的实现 |
+| 版本 / 提交 | 核心交付 |
 | --- | --- |
-| 58f280a | 基于 gotohp 的 Windows 便携客户端、中文界面、IPv4 调度、分片及本地 DPAPI 存储 |
-| 9bb53d0 | 扫描提示、慢启动、双队列、错误恢复、SQLite 任务快照及增量相册 |
-| 55be634 | Skill 分场景文档、安装脚本、环境检测和发布前检查 |
-| 067894f | 普通媒体串行批量提交、错误对账、Windows 版本资源及版本化文件名 |
+| `v0.11.1` / `58f280a` | 基于 gotohp 的 Windows 便携单 EXE、中文界面、IPv4 调度、16 MiB 分片与 DPAPI 本地存储 |
+| `v0.12.0` / `067894f` | 普通媒体串行批量提交（最多 50 项）、SQLite 任务快照与增量相册日志、Windows 版本资源 |
+| `v0.12.1` / `96d4e33` | 按账号共享 RPC 预算（`core/rpc_budget.go`）、429 `Retry-After` 共享冷却、脱敏且 4 秒自动消失的红色聚合告警弹窗 |
+| `v0.12.2` / `6b6c11e` | 已有云端相册 ID 的旧 `confirmed=0` 记录重启自动解锁、`AddMediaToAlbum` 安全重试、实时相册写入进度、RPC 预留调至 10% |
+| `v0.13.0` / `754304d` | 流式批量查重（`core/batch_hash.go`，实测 FormatA 最高 1,000 哈希/RPC）、409 合并为单次批量核对 |
+| `v0.13.1` / `37a4e2f` | 5 档自适应多路批量查重（`5×5 / 4×25 / 3×125 / 2×250 / 1×500`）、非阻塞相册队列 + 500 项/批 + 3 相册并发、`BearerToken()` 并发锁 |
+| `v0.13.2` / `adee812` | **紧急回退**：恢复 `photosdata-pa.googleapis.com` 走已验证的 `rules.json` 入口（`47.102.115.14`），修复 Google 上传边缘 IP 鉴权返回 `HTTP 403 AccessDenied` |
+| `v1.0.0` / `a39f5e5` | 里程碑大版本（本地标签 `v1.0.0-gemini`），三大元数据接口全批量化与 `audit.py` 0 告警通过 |
+| `v1.1.0` / `f5eb5d9` | 多网卡双流并发加速（`core/nic_windows.go`），支持有线 + 手机热点/USB 共享等任意 2+ 张物理 IPv4 网卡叠加及单网卡速率/流量统计 |
+| `v1.1.1` / `06b32b8` | 基于实时总带宽与会话峰值的 16 MiB 分片无损换线（`shouldSwitchSlowChunk`）；正文池默认禁用低速中转 `47.102.115.14` |
+| `v1.1.2` / `53e0117` | 逐项解析 `CreateMediaItemsResponse` 状态码与 `UploadToken` 回显，隔离坏文件不连坐、过期 `pending` 凭据自动清理重传、同次运行内 SHA-1 内存去重 |
+| `v1.1.3` / `71364e4` | 滑动窗口重构为快启动（`max(8, 上限/2)` 起步）+ 慢降速（丢包只砍 1 个通道，429 温和降 25%） |
 
-- 入口 main.go 启动 Wails，frontend/src/App.vue 处理三种拖放区域。上传设置中的「包含子文件夹」决定递归。core/upload.go 按扩展名筛选、去重和分类。没有任务时检查扫描提示。目录读取失败可能只影响某个分支。
-- GUI 便携模式由 core/pipeline.go 调度。先算 SHA-1，查重命中时复用媒体 ID。普通文件查重失败会返回错误。动态照片另走 livephoto_upload.go，CLI 的旧路径也要单独检查。
-- 传输使用系统路由。入口映射与正文 IP 池分开；不固定网卡。总限速只管正文。不要把 TLS 成功当作 VPN 流量证明。不要承诺无限存储。
-- 窗口初始最多 2 路，成功累计到窗口大小后增加一路，增长间隔至少 1 秒，失败减半、至少 1 路，5 秒内暂停增长。它调节在途工作，不等价于每分钟请求配额。旧版等待提交占据上传名额，后改为独立移交。v0.12.0 中队列仍有上限，积压时允许暂停新任务。
-- 正文以 16 MiB 顺序分片，恢复以服务器确认范围为准。上传完成后，待提交数据加密落库并移交。普通文件按每批最多 50 个、从首项开始聚合最多 1.2 秒，由单实例内一个循环串行提交。界面上的提交数是文件数。不同进程及动态照片不受此循环统一约束。
-- core/batch_commit.go 检查响应条数、空 ID 和重复 ID。完整响应按位置映射；位置顺序只经有限实测。缺项时逐个按哈希确认，409 等可重试失败仅拆分尚未确认项，最多再拆两轮。不要直接把第一个返回值用于整批。异常时批量查重可能造成额外限流。
+## 2. 核心架构与已验证协议记忆
 
-## 恢复与相册一致性
+### 2.1 控制面与数据面严格分离（红线教训）
+- **控制面 (`photosdata-pa.googleapis.com`)**：查重（`5084965799730810217`）、提交（`16538846908252377752`）、建相册（`8386163679468898444`）、加相册（`484917746253879292`）**必须继续走 `rules.json` 映射的已验证入口（当前为 `47.102.115.14`）**，且走系统默认路由。
+  - **踩坑教训（v0.13.1）**：Google 正文边缘 IP（如 `34.144.170.27`、`142.250.197.123`）对 `photosdata-pa` 无凭据探测返回 `HTTP 401`（具有误导性），但带真实 Bearer Token 请求会直接返回 **`HTTP 403 <Code>AccessDenied</Code>`**！
+  - **铁律**：更改任何服务端入口 IP 前，必须使用真实授权验证拿到 `HTTP 200`，禁止仅凭未鉴权 `401` 做切换决策。
+- **数据面 (`photos.googleapis.com`)**：16 MiB 正文分片 PUT 走 16 个优选 Google 边缘 IP 池 + 可选多网卡绑定。
+  - `47.102.115.14` 在 256 KiB 探测中延迟低，但长连接正文吞吐仅约 `200 KB/s`，已在 `poolIPs` 末尾默认禁用（保留给 `rules.json` 控制面）。
 
-Data/Resume/tasks.db 包含 pending、snapshot、albums、members。路径清单、待提交内容和远端相册 ID 由 Windows DPAPI 保护，其他索引及状态不全是密文。不要分发数据库、WAL、SHM 或整个 Data。升级须先完全退出，保留原 Windows 用户及整个 Data 目录。
+### 2.2 按账号共享 RPC 配额（`core/rpc_budget.go`）
+- 统一纳管所有 `photosdata-pa.googleapis.com` 请求，不计入正文分片 PUT、认证和线路探测。
+- 默认 `400 次/分`（界面 `60–480` 可调），预留 `10%` 给提交与相册避免查重饿死提交；命中 `HTTP 429` 优先遵守 `Retry-After`，进入账号级共享冷却并在界面展示滚动用量、P50/P95 延迟与倒计时。
+- 界面所有红色错误弹窗在 `frontend/src/App.vue` + `frontend/src/utils/errorFormat.ts` 按错误类别聚合计数、脱敏隐藏原始二进制/账号/项目标识，并固定在 **4 秒内自动消失**（`3.5s` duration + `3.8s` 兜底 `dismiss`）。
 
-- 每个账号只保留最近一次快照，新任务会覆盖。恢复会重新扫描及查重，关闭强制上传及本地删除。普通文件成功后清理 pending。中断后不要清除账号或删除 Resume。
-- core/album_journal.go 按账号与目录绝对路径或手动目标映射，首项创建，随后每 50 项或约 5 秒刷新。分册阈值为本地策略 20,000 项。未确认的写入会阻止同组再次盲目创建。图库和相册是引用关系。
-- 不能保证绝对幂等。旧版未记录的相册、移动目录、云端手工删除、数据库丢失或换机都可能导致本地映射不再适用。缺少可靠的远端相册成员对账与人工解除歧义流程。不要以删除数据库作为自动修复。
-- 已知风险还包括恢复快照中的文件变化、单任务覆盖、多实例争用、过期提交凭证、异常退出后的残留文件。相册模式会保留原件。验证这些场景时只用合成媒体。
+### 2.3 三大元数据接口批量化与真实 Protobuf 协议细节
+1. **批量云端查重 (`core/batch_hash.go`)**：
+   - 实测 `HashCheck`（`5084965799730810217`）采用 FormatA（`field1 { repeated field1 { sha1Hash = 1 }; field2 {} }`），单次最高实测支持 **1,000 个哈希（约 521 ms）** 且精确返回 `(sha1 -> media_key)`。
+   - 线上采用 8 路本地 SHA-1 + 5 档自适应并发：`5×5`（积压 <20）、`4×25`（≥20）、`3×125`（≥100）、`2×250`（≥200）、`1×500`（≥400）。命中远端重复直接跳过上传线程池并保留 `MediaKey` 送入相册队列。
+   - `pipeline.uploadedKeys` 额外做同次运行内 SHA-1 内存去重，避免同目录多份相同文件重复上传撞批。
+2. **批量提交与逐项状态码解析 (`core/batch_commit.go`)**：
+   - 普通媒体按每批最多 `50` 项、从首项开始聚合最多 `1.2s`，串行提交。
+   - **实测抓包确认的 `CreateMediaItemsResponse.Item`（顶层 repeated `field 1`）完整结构**：
+     - `field 1 (bytes)`：逐字节原样回显请求里的 `MediaItemBlueprint.upload_token`（可抗乱序、抗截断精准定位）；
+     - `field 2 (varint)`：Google 标准逐项状态码：
+       - `0` = `OK`（伴随 `field 3` 里的 `MediaKey`；文件已存在云端时也会返回 `0` 与原 `MediaKey`）
+       - `3` = `INVALID_ARGUMENT`（单文件损坏或格式/编码不被支持，伴随 `field 4` 子原因码；**绝不折半全局窗口**，仅对该文件报错）
+       - `5` = `NOT_FOUND`（Scotty 上传凭据已过期或无效，例如旧 `tasks.db` 残留的 `pending`；触发 `pipeline.executePrepared` 清理该 `pending` 记录并自动重新上传 1 次，由 `fileJob.handedOff` 保护 `dispatchStream` 状态计数不漂移）
+       - `6` = `ALREADY_EXISTS`（同批重复或并发冲突，查重恢复或拆批重试）
+       - `4 / 8 / 10 / 13 / 14` = 服务端临时波动（查重 + 拆批重试）
+     - `field 3 (bytes)`：`ResultItem { field 1 = media_key }`。
+   - 已成功返回有效 `MediaKey` 的同批文件立即放行，绝不再因单个异常项整批报“响应不完整”或触发并发窗口折半。
+3. **非阻塞多相册同步 (`core/album_journal.go`)**：
+   - 使用无界 FIFO `albumQueue` 解耦上传与相册，单批上限 `500` 项，支持最多 **3 个不同相册并发写入**（同一相册内部严格串行）。
+   - 本地 `Data/Resume/tasks.db` 表结构：`snapshot`、`pending`、`albums`、`members`。
+   - **相册映射规则（排查用户问题必知）**：
+     - 自动创建相册：`auto:<目录绝对路径小写>`；
+     - 上传到指定相册：`manual:<相册名称>`；
+     - 显式填 `AF1Qip...` 标识：直接追加到对应云端相册，不受本地缓存限制。
+     - **注意**：用户在 Google 相册网页手动删除云端相册不会删除图库照片；但若本地 `tasks.db` 仍存着同 `identity` 的 `albums` 和 `members (confirmed=1)`，再次拖入同路径/同名时会跳过已记录项，新增项会拿已删旧相册 ID 请求导致 `404`。绕开方法：改用「指定相册」填临时新名再改回原名，或在无其他未完成相册任务时删除 `Data/Resume/tasks.db`（保留 `Data/Accounts`）。
 
-## 实测与证据边界
+### 2.4 双网卡双流加速、分片换线与滑动窗口
+- **多网卡双流 (`core/nic_windows.go`, `core/performance.go`, `core/direct.go`)**：
+  - 自动枚举已联网 IPv4 物理/手机热点网卡，过滤常见虚拟/TUN 网卡；Windows 底层拨号通过 `LocalAddr` + `ws2_32.dll` `setsockopt(IPPROTO_IP, IP_UNICAST_IF, ntohl(ifIndex))` 将不同上传连接精准分流到各勾选网卡。
+  - 按 `(NIC, IP)` 独立统计实时速度、累计字节与故障冷宫隔离；某张网卡断开时自动跨网卡断点续传。
+  - **已实测验证**：有线上传、热点上传、以及单文件第 1 片走有线 + 第 2 片切热点，三者混合经默认元数据路由批量提交均返回 `HTTP 200` 且 `3/3` 入库查重命中。
+- **带宽感知 16 MiB 分片无损换线 (`core/smart_upload.go`, `core/performance.go`)**：
+  - 仅在 16 MiB 完整分片边界评估，不浪费已传字节、不误隔离正常 IP、每文件最多切 3 次、开启全局限速（`Limit > 0`）时禁用。
+  - 高并发（活跃 ≥ 3 路）：单分片均速 `< 0.4 × (实时总速度 / 活跃路数)` 才判定为拖后腿慢线；
+  - 低并发尾文件（活跃 1～2 路）：对照当前会话实测峰值带宽判定空载慢线，解决最后剩一个大视频粘死在低速线路的问题。
+- **快启动 + 慢降速滑动窗口 (`core/pipeline.go`)**：
+  - 初始窗口 `max(8, 上限/2)`（4→4，8→8，16→8，32→16），首次遇错前快启动每完成 1 项 `+2`（接近上限 `+1`，间隔 250ms），32 路约 12 个文件即可拉满；
+  - 普通网络丢包/断流/超时/409 **只砍 1 个通道**（`limit - 1`，冷却 2s），平滑恢复（每完成 `max(2, limit/4)` 项 `+1`）；
+  - 账号级 `HTTP 429` 温和回退 25%（`limit - max(1, limit/4)`，冷却 4s）。
 
-用独立合成 JPEG 做过普通媒体 RPC 实测。表中为一次提交耗时，排除传输、排队和事后查重。每组样本有限，不能推算持续吞吐。
+## 3. 未实现的待办需求（按优先级）
 
-| 张数 | 秒 | 核对结果 |
-| ---: | ---: | --- |
-| 2 | 1.09 | 2 个不同 ID |
-| 5 | 1.67 | 5 个不同 ID |
-| 10 | 1.31 | 10 个 ID，顺序一致 |
-| 20 | 1.37 | 20 个 ID，顺序一致 |
-| 30 | 1.63 | 30 个 ID，顺序一致 |
-| 50 | 1.80 | 50 个 ID，顺序一致 |
+1. **P0 小修复：相册写入超时漏重试 (`core/album.go`)**
+   - 现象：曾出现 `相册「xxx」已暂停：Post "https://photosdata-pa.googleapis.com/.../484917746253879292": context deadline exceeded`。
+   - 根因：`isRetryableAlbumError`（`core/album.go:168-183`）只匹配字符串 `"timeout"` / `"connection"`，漏判 Go 标准 `context.DeadlineExceeded` 和 `net.Error`，导致 `AddMediaToAlbum` 一遇 25 秒拨号/TLS 抖动超时**零重试直接永久暂停相册**。
+   - 修复方向：在 `isRetryableAlbumError` 中补充 `errors.Is(err, context.DeadlineExceeded)`、`net.Error`、`io.EOF` / `unexpected EOF`；同时在 `album_journal.go` 报错文案脱敏原始 URL；可选增强：遇到 `HTTP 404`（云端相册已被用户手动删除）时给出更明确指引或提供安全清理旧相册映射的能力。
+2. **中大型需求：云端占额度照片检测 → 原图下载校验 → 删云端 → 免配额重传**
+   - 目标：找出云端实际占用存储额度的照片/视频，无损下载并校验字节/SHA-1 一致后，由用户确认彻底删除（清空回收站避免 SHA-1 去重命中旧计费项），再免配额重传并加回原相册（保持原相册名与原时间戳，无 EXIF 图片通过回写 `FileLastModifiedTimestamp` 保住时间线位置）。
+   - **第一步前提**：必须先在获授权测试账号上做纯只读原型探测，验证移动端 `SyncUserMedia` 接口字段（配额占用字节、原文件大小、SHA-1、原图下载地址、`utc_timestamp`、所属相册列表）以及下载原图字节与本地 SHA-1 100% 一致。
+   - **安全红线**：严格分阶段（只读扫描 → 下载校验 → 用户显式确认删除 → 免配额重传与相册还原），禁止无人值守“边下边永久删”。注意说明局限：旧分享链接、星标、在线编辑记录会重置；手动拖拽排过序的相册如需原位插回需额外研究重排 RPC。
+3. **中大型需求：A 账号图库迁移到 B 账号**
+   - 与上项共用 `SyncUserMedia` + 原图下载底层能力，支持边下边传流式中转并重建相册（当前已有零流量替代方案为官方 Partner Sharing，或 Takeout 导出后用 PhotosSmart 重传）。
 
-另一次有并发上传时，2 张约 24 秒，5 张约 29 秒后返回 409。不能据此断定唯一原因。50 是当前验证范围，不是非公开接口的正式保证。Google 官方 Library API 的规则不能直接替代此实现。上述测试使用独立试验程序，完整 GUI 在大图库下尚未验证。仓库保留离线用例，不包含真实账号或联网测试入口。
+## 4. 常用验证与构建命令
 
-## 下一步 P0：按用户共享 RPC 预算（尚未实现）
+本地工具链已在系统 PATH（PowerShell 新会话如未生效先刷新 Machine/User PATH）；`./build.ps1` 若受 ExecutionPolicy 拦截可直接执行内联命令：
 
-已观察到普通图片查重返回 HTTP 429 / RATE_LIMIT_EXCEEDED，响应指向 PhotosFeService RPC calls per minute per user，当次显示 480 次/分钟。其他环境可能不同。更换 IP、提高上传并发、只合并提交都无法解决账号级预算。不要绕过服务配额。
-
-1. 在 core/api.go 给 photosdata-pa.googleapis.com 的查重、提交、创建相册、添加成员请求提供同一账号共享的请求入口。检查 core/batch_commit.go 的补查、动态照片和重试。不要把正文分片、认证和探测混入该计数，也不要破坏 routes.go 对 HTTP Transport 的类型要求。
-2. 建议先用保守的 400 次/分钟均匀调度作为可调起点，使用滚动窗口和可取消等待。为提交与相册预留份额，避免查重耗尽预算。按实际发出的 RPC 计费，50 张一次提交只算该次请求，逐张查重仍是多次。
-3. 429 时优先遵守 Retry-After，缺失时共享冷却并逐渐恢复。尤其要在 sendGroup 的逐条补查之前等待。区分限流、提交冲突、传输故障和永久错误。用户取消应立即唤醒所有等待者。不要盲重放结果不确定的相册写入。
-4. 在 NetworkPanel.vue 和 Upload.vue 显示滚动用量、等待原因与倒计时。界面聚合同类错误并隐藏原始二进制响应、账号标识及服务项目号。只收集匿名计数和耗时分位数。
-5. 用假时钟和模拟 HTTP 测 32 路、连续 429、补查、用户取消及无关账号隔离。断言任意 60 秒内不超配置、无重试风暴、未确认文件不标成功。再测十万级模拟任务的内存、队列与崩溃恢复。未经新授权不要在真人图库压测。
-
-## 建议验证顺序
-
-在 Windows 仓库根目录运行以下命令。构建需要 Go 1.27.4、Node 24 和 pnpm 11 的已验证组合，独立终端可能需要单独设置 PATH。Python 只用于可选检查。
-
-~~~powershell
-go test -tags cli -count=1 ./core -run 'Test(BatchCommitPayload|409Recovery|WindowFeedback|SlowCommitDispatch|StaggeredRetry|RecoverAlbumJournal|NestedFolderDrop)$'
-go test -tags cli -count=1 ./...
+```powershell
+$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
 go vet -tags cli ./core
-./build.ps1
-(Get-Item bin/PhotosSmart.exe).VersionInfo | Format-List FileVersion,ProductVersion,ProductName
-~~~
+go test -tags cli -count=1 ./...
+Set-Location frontend; pnpm.cmd run build; Set-Location ..
+go run ./internal/versionres
+go build -tags production -ldflags="-s -w -H windowsgui -X main.Version=1.1.3" -o bin/PhotosSmart-v1.1.3-win-x64_gemini.exe .
+python ./skills/photos-smart/scripts/audit.py
+```
 
-下次版本建议 v0.12.1。同步修改 build/windows/info.json 的固定版本和字符串版本、CHANGELOG.md、安装脚本的版本与摘要。版本标签必须对准实际编译源码。分发前验证 ZIP 单文件清单、EXE 属性和远端 SHA-256。
+测试说明：离线单测均使用模拟 HTTP / 合成媒体，禁止在仓库中写入真实账号邮箱、本地用户路径、局域网 IP、Token 或测试媒体。需要实测 Google 接口时，仅在用户授权的测试账号下使用 `2000-01-01` 合成微型图并列出文件名便于清理。
